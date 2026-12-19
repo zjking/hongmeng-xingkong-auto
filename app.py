@@ -1,0 +1,350 @@
+"""鸿蒙星空自动化助手 - PySide6 图形界面。"""
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
+from PySide6.QtGui import QFont, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from xingkong.config import Config, LOGS_DIR, SHOTS_DIR
+from xingkong.engine import AutomationEngine
+
+
+STYLE = """
+QMainWindow, QWidget { background: #f4f7f9; color: #1f2933; }
+QFrame#card { background: #ffffff; border: 1px solid #e1e8ee; border-radius: 12px; }
+QLabel#title { font-size: 22px; font-weight: 700; color: #12364a; }
+QLabel#subtitle { color: #5f7483; font-size: 12px; }
+QLabel#statusPill { background: #e8f1f5; color: #215a73; border-radius: 10px; padding: 4px 10px; font-weight: 600; }
+QPushButton { border-radius: 8px; padding: 8px 16px; font-weight: 600; border: 1px solid #cdd9e1; background: #ffffff; }
+QPushButton:hover { background: #eef4f7; }
+QPushButton#primary { background: #1f8a70; color: white; border: none; }
+QPushButton#primary:hover { background: #187560; }
+QPushButton#danger { background: #d9534f; color: white; border: none; }
+QPushButton#danger:hover { background: #bf413d; }
+QPushButton:disabled { color: #9aa8b2; background: #ecf0f3; }
+QSpinBox { padding: 5px; border: 1px solid #cdd9e1; border-radius: 6px; background: white; min-width: 90px; }
+QPlainTextEdit { background: #0f1c24; color: #d5e4ec; border-radius: 8px; border: none; padding: 8px; font-family: Consolas, "Microsoft YaHei UI"; font-size: 12px; }
+QCheckBox { spacing: 6px; }
+"""
+
+
+class Signals(QObject):
+    log = Signal(str)
+    status = Signal(str)
+    finished = Signal(bool)
+
+
+class Worker(threading.Thread):
+    def __init__(self, engine: AutomationEngine, signals: Signals, mode: str = "loop"):
+        super().__init__(daemon=True)
+        self.engine = engine
+        self.signals = signals
+        self.mode = mode
+
+    def run(self) -> None:
+        ok = False
+        try:
+            if self.mode == "once":
+                ok = self.engine.run_once()
+            elif self.mode == "collect_friend":
+                self.engine.connect()
+                ok = self.engine.collect_current_friend() >= 0
+            elif self.mode == "tour_friends":
+                self.engine.tour_friends()
+                ok = True
+            else:
+                self.engine.run_forever()
+                ok = True
+        except Exception as exc:
+            self.signals.log.emit(f"运行异常：{type(exc).__name__}: {exc}")
+        finally:
+            self.signals.finished.emit(bool(ok))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("鸿蒙星空自动化助手")
+        self.resize(920, 700)
+        self.cfg = Config.load()
+        self.engine: AutomationEngine | None = None
+        self.worker: Worker | None = None
+        self._build_ui()
+        self._load_config_into_ui()
+        self._load_recent_log()
+        self._preview_timer = QTimer(self)
+        self._preview_timer.timeout.connect(self._refresh_preview)
+        self._preview_timer.start(1200)
+        self._refresh_preview()
+
+    # ---------- UI ----------
+    def _build_ui(self) -> None:
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        header = QHBoxLayout()
+        titles = QVBoxLayout()
+        title = QLabel("鸿蒙星空自动化助手")
+        title.setObjectName("title")
+        subtitle = QLabel("HDC 直连 · 自动收获 · 自动播种 · 等待成熟循环")
+        subtitle.setObjectName("subtitle")
+        titles.addWidget(title)
+        titles.addWidget(subtitle)
+        header.addLayout(titles)
+        header.addStretch(1)
+        self.status_pill = QLabel("未启动")
+        self.status_pill.setObjectName("statusPill")
+        header.addWidget(self.status_pill)
+        root.addLayout(header)
+
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        root.addLayout(body, 1)
+
+        # 左侧：控制 + 参数
+        left = QVBoxLayout()
+        left.setSpacing(12)
+        body.addLayout(left, 3)
+
+        ctrl_card = QFrame()
+        ctrl_card.setObjectName("card")
+        ctrl = QHBoxLayout(ctrl_card)
+        ctrl.setContentsMargins(14, 12, 14, 12)
+        self.btn_start = QPushButton("▶ 开始自动循环")
+        self.btn_start.setObjectName("primary")
+        self.btn_stop = QPushButton("■ 停止")
+        self.btn_stop.setObjectName("danger")
+        self.btn_stop.setEnabled(False)
+        self.btn_once = QPushButton("执行一轮")
+        ctrl.addWidget(self.btn_start)
+        ctrl.addWidget(self.btn_stop)
+        ctrl.addWidget(self.btn_once)
+        ctrl.addStretch(1)
+        left.addWidget(ctrl_card)
+
+        form_card = QFrame()
+        form_card.setObjectName("card")
+        form = QFormLayout(form_card)
+        form.setContentsMargins(16, 12, 16, 12)
+        form.setSpacing(8)
+        self.spin_maturity = QSpinBox()
+        self.spin_maturity.setRange(10, 3600)
+        self.spin_maturity.setSuffix(" 秒")
+        self.spin_interval = QSpinBox()
+        self.spin_interval.setRange(2, 300)
+        self.spin_interval.setSuffix(" 秒")
+        self.spin_click = QSpinBox()
+        self.spin_click.setRange(300, 3000)
+        self.spin_click.setSingleStep(50)
+        self.spin_click.setSuffix(" 毫秒")
+        self.spin_unlocked = QSpinBox()
+        self.spin_unlocked.setRange(1, 24)
+        self.spin_unlocked.setSuffix(" 块")
+        self.chk_launch = QCheckBox("不在前台时自动拉起鸿蒙星空")
+        form.addRow("作物成熟时间", self.spin_maturity)
+        form.addRow("检查间隔", self.spin_interval)
+        form.addRow("连点间隔", self.spin_click)
+        form.addRow("已解锁地块数", self.spin_unlocked)
+        form.addRow("", self.chk_launch)
+        left.addWidget(form_card)
+
+        friend_card = QFrame()
+        friend_card.setObjectName("card")
+        friend_layout = QVBoxLayout(friend_card)
+        friend_layout.setContentsMargins(14, 10, 14, 12)
+        friend_title = QLabel("好友花园采集")
+        friend_title.setStyleSheet("font-weight: 600; color: #215a73;")
+        friend_row = QHBoxLayout()
+        self.btn_collect_friend = QPushButton("采集当前好友")
+        self.btn_tour = QPushButton("好友巡游采集")
+        self.spin_friend_limit = QSpinBox()
+        self.spin_friend_limit.setRange(1, 100)
+        self.spin_friend_limit.setSuffix(" 位")
+        self.spin_friend_limit.setToolTip("依次巡游的好友数量上限")
+        friend_row.addWidget(self.btn_collect_friend)
+        friend_row.addWidget(self.btn_tour)
+        friend_row.addWidget(self.spin_friend_limit)
+        friend_row.addStretch(1)
+        friend_tip = QLabel("「采集当前好友」需手机停在好友花园；「好友巡游」会自动进入好友列表并从第一位好友开始依次采集。")
+        friend_tip.setWordWrap(True)
+        friend_tip.setStyleSheet("color:#5f7483;font-size:11px;")
+        friend_layout.addWidget(friend_title)
+        friend_layout.addLayout(friend_row)
+        friend_layout.addWidget(friend_tip)
+        left.addWidget(friend_card)
+
+        log_card = QFrame()
+        log_card.setObjectName("card")
+        log_layout = QVBoxLayout(log_card)
+        log_layout.setContentsMargins(12, 10, 12, 12)
+        log_title = QLabel("运行日志")
+        log_title.setStyleSheet("font-weight: 600; color: #215a73;")
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(2000)
+        log_layout.addWidget(log_title)
+        log_layout.addWidget(self.log_view, 1)
+        left.addWidget(log_card, 1)
+
+        # 右侧：实时画面
+        right_card = QFrame()
+        right_card.setObjectName("card")
+        right_layout = QVBoxLayout(right_card)
+        right_layout.setContentsMargins(10, 10, 10, 10)
+        cap = QLabel("手机实时画面")
+        cap.setStyleSheet("font-weight: 600; color: #215a73;")
+        self.preview = QLabel("等待截图...")
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setMinimumWidth(300)
+        self.preview.setStyleSheet("background: #eef3f6; border-radius: 8px; color: #7d919e;")
+        right_layout.addWidget(cap)
+        right_layout.addWidget(self.preview, 1)
+        body.addWidget(right_card, 2)
+
+        self.setCentralWidget(central)
+        self.setStyleSheet(STYLE)
+
+        self.btn_start.clicked.connect(lambda: self._start("loop"))
+        self.btn_once.clicked.connect(lambda: self._start("once"))
+        self.btn_collect_friend.clicked.connect(lambda: self._start("collect_friend"))
+        self.btn_tour.clicked.connect(lambda: self._start("tour_friends"))
+        self.btn_stop.clicked.connect(self._stop)
+
+    def _load_config_into_ui(self) -> None:
+        self.spin_maturity.setValue(int(self.cfg.maturity_seconds))
+        self.spin_interval.setValue(int(self.cfg.check_interval))
+        self.spin_click.setValue(int(self.cfg.click_interval_ms))
+        self.chk_launch.setChecked(bool(self.cfg.auto_launch))
+        self.spin_unlocked.setValue(self._read_unlocked())
+        self.spin_friend_limit.setValue(int(getattr(self.cfg, "friend_tour_limit", 23)))
+
+    def _read_unlocked(self) -> int:
+        try:
+            import json
+
+            data = json.loads(Path(self.cfg.grid_path).read_text(encoding="utf-8"))
+            return int(data.get("unlocked_count", 20))
+        except (OSError, ValueError, TypeError):
+            return 20
+
+    def _load_recent_log(self) -> None:
+        try:
+            lines = (LOGS_DIR / "assistant.log").read_text(encoding="utf-8", errors="replace").splitlines()
+            self.log_view.setPlainText("\n".join(lines[-80:]))
+            self.log_view.verticalScrollBar().setValue(self.log_view.verticalScrollBar().maximum())
+        except OSError:
+            pass
+
+    # ---------- 预览 ----------
+    def _refresh_preview(self) -> None:
+        files = []
+        for ext in ("*.jpeg", "*.jpg", "*.png"):
+            files += list(SHOTS_DIR.glob(ext))
+        if not files:
+            return
+        latest = max(files, key=lambda p: p.stat().st_mtime)
+        pix = QPixmap(str(latest))
+        if pix.isNull():
+            return
+        w = max(200, self.preview.width() - 12)
+        h = max(300, self.preview.height() - 12)
+        self.preview.setPixmap(
+            pix.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        )
+
+    # ---------- 运行控制 ----------
+    def _apply_ui_to_config(self) -> Config:
+        cfg = Config.load()
+        cfg.maturity_seconds = int(self.spin_maturity.value())
+        cfg.check_interval = int(self.spin_interval.value())
+        cfg.click_interval_ms = int(self.spin_click.value())
+        cfg.auto_launch = bool(self.chk_launch.isChecked())
+        cfg.friend_tour_limit = int(self.spin_friend_limit.value())
+        cfg.save()
+        # 更新/写入校准文件的已解锁地块数
+        try:
+            import json
+
+            path = Path(cfg.grid_path)
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            data["unlocked_count"] = int(self.spin_unlocked.value())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+        return cfg
+
+    def _append_log(self, text: str) -> None:
+        self.log_view.appendPlainText(text)
+        self.log_view.verticalScrollBar().setValue(self.log_view.verticalScrollBar().maximum())
+
+    def _set_running(self, running: bool) -> None:
+        for btn in (self.btn_start, self.btn_once, self.btn_collect_friend, self.btn_tour):
+            btn.setEnabled(not running)
+        self.btn_stop.setEnabled(running)
+
+    def _start(self, mode: str = "loop") -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        cfg = self._apply_ui_to_config()
+        signals = Signals()
+        signals.log.connect(self._append_log)
+        signals.status.connect(self._set_status)
+        signals.finished.connect(self._on_finished)
+        self.engine = AutomationEngine(cfg, log=signals.log.emit, on_status=signals.status.emit)
+        self.engine.unlocked_count = int(self.spin_unlocked.value())
+        self.worker = Worker(self.engine, signals, mode=mode)
+        self._set_running(True)
+        self._set_status("正在连接手机...")
+        self._append_log("—— 启动 ——")
+        self.worker.start()
+
+    def _stop(self) -> None:
+        if self.engine is not None:
+            self.engine.stop()
+        self._append_log("已请求停止，等待当前动作结束...")
+        self._set_status("停止中...")
+
+    def _on_finished(self, _ok: bool) -> None:
+        self._set_running(False)
+
+    def _set_status(self, text: str) -> None:
+        self.status_pill.setText(text)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self.engine is not None:
+            self.engine.stop()
+        self._preview_timer.stop()
+        event.accept()
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    font = QFont("Microsoft YaHei UI", 9)
+    app.setFont(font)
+    win = MainWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+
+# 本地运行数据（可能包含账号/设备/截图信息）
+logs/
+shots/
+experiments/
+data/config.json
+*.lock
+*.tmp
+
+# OS
+.DS_Store
+Thumbs.db
