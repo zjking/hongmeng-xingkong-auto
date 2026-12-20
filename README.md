@@ -10,9 +10,13 @@
 
 > 不需要安装 StarFriendAssistant，也不需要配置 Tesseract OCR / 本地大模型。
 
+## 使用截图
+
+![鸿蒙星空自动化助手界面截图](docs/screenshot-gui.png)
+
 ## 仓库内容说明
 
-- 已提交：程序源码、识别模板、`data/grid.json`（仅保留已解锁地块数等通用信息）、`bin/` 下的 HDC 工具（OpenHarmony 开源组件）、启动脚本与说明。
+- 已提交：程序源码、识别模板、`data/grid.json`（仅保留已解锁地块数等通用信息）、`bin/` 下的 HDC 工具（OpenHarmony 开源组件）、启动脚本、说明与 `docs/` 截图。
 - 已忽略（`.gitignore`）：`logs/`、`shots/`、`experiments/`、`data/config.json`（可能包含本机路径/设备序列号等个人信息）。
 - 首次运行会在本地自动生成 `data/config.json`；如需手动配置，复制 `xingkong/config.py` 的默认值即可。
 
