@@ -1,6 +1,8 @@
 # Python
 __pycache__/
 *.pyc
+.venv/
+venv/
 
 # 本地运行数据（可能包含账号/设备/截图信息）
 logs/
