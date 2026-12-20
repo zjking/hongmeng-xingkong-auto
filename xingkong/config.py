@@ -32,8 +32,8 @@ class Config:
     auto_launch: bool = True         # 不在前台时自动拉起鸿蒙星空
     # 种子栏里目标作物的图标中心（当前 1320x2848 视图，模板匹配可自动校正）
     seed_icon_hint: tuple[int, int] = (248, 2492)
-    # 安全背景点：点击可关闭弹出面板而不会退出元服务
-    background_point: tuple[int, int] = (660, 1200)
+    # 安全背景点：点击上方天空空白处，可关闭弹出面板而不会误触按钮/建筑（各皮肤通用）
+    background_point: tuple[int, int] = (1000, 700)
     # 好友采集相关（1320x2848 实测坐标）
     friend_tour_limit: int = 23
     friends_button: tuple[int, int] = (1200, 2530)
@@ -61,6 +61,9 @@ class Config:
                     if hasattr(cfg, key):
                         if key in ("seed_icon_hint", "background_point", "friends_button", "first_visit_button", "go_home_button"):
                             value = tuple(value)
+                        # 旧版默认背景点 (660,1200) 在新环境皮肤下会误触“星空许愿”，自动迁移到安全天空点
+                        if key == "background_point" and value == (660, 1200):
+                            continue
                         setattr(cfg, key, value)
             except (OSError, ValueError, TypeError):
                 pass

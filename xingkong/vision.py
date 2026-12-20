@@ -37,6 +37,12 @@ class Vision:
         self.flower = load_template("flower_head.png")
         self.go_space = load_template("go_space.png")
         self.friend_button = load_template("friend_button.png")
+        # 兼容多套环境皮肤：friend_button.png / friend_button_skin.png / 以后新增的 friend_button_*.png
+        self.friend_buttons = []
+        for path in sorted(self.dir.glob("friend_button*.png")):
+            tpl = cv2.imread(str(path))
+            if tpl is not None:
+                self.friend_buttons.append(tpl)
         self.basket = load_template("basket.png")
         self.seedbar = load_template("seedbar_sunflower.png")
         self.scissors_mask = cv2.imread(str(self.dir / "scissors_mask.png"), cv2.IMREAD_GRAYSCALE)
@@ -95,10 +101,13 @@ class Vision:
             sc, cx, cy = self.match(img_bgr, self.seedbar, region)
             if sc > seed_score:
                 seed_score, sx, sy = sc, cx, cy
-        # 自家花园用屏幕固定的“好友”按钮模板判断，不受场景相机缩放/平移影响
-        garden_score, gx, gy = self.match(
-            img_bgr, self.friend_button, (int(w * 0.78), int(h * 0.80), w, int(h * 0.98))
-        )
+        # 自家花园用屏幕固定的“好友”按钮模板判断（支持多套环境皮肤），不受场景缩放/平移和皮肤变化影响
+        garden_score, gx, gy = 0.0, None, None
+        region = (int(w * 0.78), int(h * 0.80), w, int(h * 0.98))
+        for tpl in self.friend_buttons:
+            sc, cx, cy = self.match(img_bgr, tpl, region)
+            if sc > garden_score:
+                garden_score, gx, gy = sc, cx, cy
         garden = garden_score >= 0.72
         return {
             "garden": garden,
