@@ -1,0 +1,43 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build release zip
+        run: python scripts/build_release.py
+
+      - name: Publish to GitHub Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = (python -c "import sys; sys.path.insert(0,'.'); from xingkong import __version__; print(__version__)").Trim()
+          $tag = if ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}" } else { "v$ver" }
+          $zip = Get-ChildItem dist/releases/*.zip | Select-Object -First 1
+          gh release view $tag --repo "${{ github.repository }}" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip.FullName --clobber --repo "${{ github.repository }}"
+          } else {
+            gh release create $tag $zip.FullName --title "$tag 鸿蒙星空自动化助手（Windows 免安装版）" --generate-notes --repo "${{ github.repository }}"
+          }

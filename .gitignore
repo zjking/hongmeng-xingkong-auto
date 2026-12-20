@@ -12,6 +12,11 @@ data/config.json
 *.lock
 *.tmp
 
+# 构建产物
+build/
+dist/
+*.spec
+
 # OS
 .DS_Store
 Thumbs.db

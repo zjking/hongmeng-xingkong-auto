@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from PIL import Image
 
-from xingkong import crops
+from xingkong import __version__, crops
 from xingkong.config import Config, LOGS_DIR, SHOTS_DIR
 from xingkong.device import HdcDevice
 from xingkong.engine import AutomationEngine
@@ -88,7 +88,7 @@ class Worker(threading.Thread):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("鸿蒙星空自动化助手")
+        self.setWindowTitle(f"鸿蒙星空自动化助手 v{__version__}")
         self.resize(920, 700)
         self.cfg = Config.load()
         self.engine: AutomationEngine | None = None
@@ -110,7 +110,7 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         titles = QVBoxLayout()
-        title = QLabel("鸿蒙星空自动化助手")
+        title = QLabel(f"鸿蒙星空自动化助手 v{__version__}")
         title.setObjectName("title")
         subtitle = QLabel("HDC 直连 · 自动收获 · 自动播种 · 等待成熟循环")
         subtitle.setObjectName("subtitle")

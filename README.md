@@ -14,6 +14,15 @@
 
 ![鸿蒙星空自动化助手界面截图](docs/screenshot-gui.png)
 
+## 下载即用（Windows 免安装版）
+
+前往 [Releases](https://github.com/zjking/hongmeng-xingkong-auto/releases) 下载最新的 `XingkongAuto-v*-Windows-x64.zip`：
+
+1. 将压缩包**完整解压**到任意有写入权限的文件夹；
+2. 双击其中的 **`鸿蒙星空自动化助手.exe`** 即可使用；
+3. 已内置 Python 运行环境、PySide6、OpenCV、NumPy、Pillow 与 HDC 工具，**无需安装任何环境或依赖**；
+4. 首次运行会在程序目录自动创建 `data/config.json`、`logs/`、`shots/`。
+
 ## 仓库内容说明
 
 - 已提交：程序源码、识别模板、`data/grid.json`（仅保留已解锁地块数等通用信息）、`bin/` 下的 HDC 工具（OpenHarmony 开源组件）、启动脚本、说明与 `docs/` 截图。
@@ -40,6 +49,8 @@ starfriend_auto/
 ├─ cli.py                 # 命令行入口
 ├─ start_gui.bat          # 双击启动图形界面
 ├─ run_loop.bat           # 双击后台命令行循环（带控制台）
+├─ scripts/build_release.py # 构建 Windows 免安装 zip 并上传 Releases
+├─ .github/workflows/release.yml # 推送 v* 标签时自动构建并发布 Release
 ├─ bin/hdc.exe            # 随包 HDC 工具
 ├─ assets/templates/      # 画面识别模板（花盘、收获篮、种子栏、小剪刀、大剪刀等）
 ├─ assets/templates/crops/# 各种作物的种子栏图标模板
@@ -119,6 +130,20 @@ python cli.py --tour-friends 23
 - 环境皮肤兼容：自家花园页面通过 `friend_button*.png` 多皮肤模板识别，关闭弹层使用上方天空安全点，更换环境皮肤后仍可正常识别地块与种植。
 - 好友花园：单个好友 20 朵全部采集；巡游 2 位好友分别采集 20 朵 / 16 朵后自动返回本家花园。
 - 好友采集的「修剪次数」按游戏实际次数递增（如 0→20→36→…→70/200）。
+
+## 构建与发布
+
+```bat
+python -m pip install -r requirements.txt pyinstaller
+
+:: 仅本地构建 Windows 免安装 zip（输出到 dist/releases/）
+python scripts/build_release.py
+
+:: 构建并上传到 GitHub Releases（标签为 v{版本号}）
+python scripts/build_release.py --upload
+```
+
+版本号位于 `xingkong/__init__.py`。推送 `v*` 标签（如 `v0.2.0`）时，GitHub Actions 会自动在 Windows 环境构建 zip 并创建/更新 Release。
 
 ## 注意事项
 
