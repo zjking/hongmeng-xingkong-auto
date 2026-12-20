@@ -10,11 +10,14 @@ from PySide6.QtGui import QFont, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
+    QDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
@@ -22,7 +25,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from PIL import Image
+
+from xingkong import crops
 from xingkong.config import Config, LOGS_DIR, SHOTS_DIR
+from xingkong.device import HdcDevice
 from xingkong.engine import AutomationEngine
 
 
@@ -160,6 +167,20 @@ class MainWindow(QMainWindow):
         self.spin_unlocked.setRange(1, 24)
         self.spin_unlocked.setSuffix(" 块")
         self.chk_launch = QCheckBox("不在前台时自动拉起鸿蒙星空")
+        self.combo_crop = QComboBox()
+        self.combo_crop.setEditable(True)
+        self.combo_crop.addItems(crops.preset_names())
+        self.combo_crop.setToolTip("可选择预设作物，也可直接输入自定义作物名称；种子图标可在右侧采集")
+        self.lbl_seed_status = QLabel()
+        self.btn_seed_calibrate = QPushButton("采集种子图标")
+        seed_row = QHBoxLayout()
+        seed_row.addWidget(self.lbl_seed_status, 1)
+        seed_row.addWidget(self.btn_seed_calibrate)
+        seed_wrap = QWidget()
+        seed_wrap.setLayout(seed_row)
+        seed_row.setContentsMargins(0, 0, 0, 0)
+        form.addRow("循环作物", self.combo_crop)
+        form.addRow("种子图标", seed_wrap)
         form.addRow("作物成熟时间", self.spin_maturity)
         form.addRow("检查间隔", self.spin_interval)
         form.addRow("连点间隔", self.spin_click)
@@ -228,14 +249,112 @@ class MainWindow(QMainWindow):
         self.btn_collect_friend.clicked.connect(lambda: self._start("collect_friend"))
         self.btn_tour.clicked.connect(lambda: self._start("tour_friends"))
         self.btn_stop.clicked.connect(self._stop)
+        self.combo_crop.activated.connect(self._on_crop_selected)
+        self.combo_crop.currentTextChanged.connect(lambda _t: self._update_seed_status())
+        self.btn_seed_calibrate.clicked.connect(self._calibrate_seed_icon)
 
     def _load_config_into_ui(self) -> None:
+        crop = self.cfg.crop_name or "黄色向日葵"
+        if self.combo_crop.findText(crop) < 0:
+            self.combo_crop.addItem(crop)
+        self.combo_crop.setCurrentText(crop)
         self.spin_maturity.setValue(int(self.cfg.maturity_seconds))
         self.spin_interval.setValue(int(self.cfg.check_interval))
         self.spin_click.setValue(int(self.cfg.click_interval_ms))
         self.chk_launch.setChecked(bool(self.cfg.auto_launch))
         self.spin_unlocked.setValue(self._read_unlocked())
         self.spin_friend_limit.setValue(int(getattr(self.cfg, "friend_tour_limit", 23)))
+        self._update_seed_status()
+
+    def _current_crop_name(self) -> str:
+        name = self.combo_crop.currentText().strip()
+        return name or "黄色向日葵"
+
+    def _on_crop_selected(self, index: int) -> None:
+        name = self.combo_crop.itemText(index).strip()
+        if not name:
+            return
+        seconds = crops.preset_maturity(name)
+        if seconds is not None:
+            self.spin_maturity.setValue(int(seconds))
+        self._update_seed_status()
+
+    def _update_seed_status(self) -> None:
+        name = self._current_crop_name()
+        if crops.seed_template_exists(name):
+            mode = "视觉模板识别成熟" if crops.has_mature_template(name) else "点地块探测成熟"
+            self.lbl_seed_status.setText(f"✅ 已配置（{mode}）")
+            self.lbl_seed_status.setStyleSheet("color:#1f8a70;")
+            self.btn_seed_calibrate.setText("重新采集")
+        else:
+            self.lbl_seed_status.setText("⚠ 未配置，请先采集种子图标")
+            self.lbl_seed_status.setStyleSheet("color:#c26a00;")
+            self.btn_seed_calibrate.setText("采集种子图标")
+
+    def _calibrate_seed_icon(self) -> None:
+        name = self._current_crop_name()
+        try:
+            cfg = self._apply_ui_to_config()
+            dev = HdcDevice(cfg.hdc_path, cfg.device)
+            dev.ensure_hdc()
+            dev.connect(cfg.device)
+            shot_path = dev.screenshot("calib")
+        except Exception as exc:
+            QMessageBox.warning(self, "采集种子图标", f"无法获取手机截图：{exc}")
+            return
+        try:
+            img = Image.open(shot_path).convert("RGB")
+        except OSError as exc:
+            QMessageBox.warning(self, "采集种子图标", f"无法读取截图：{exc}")
+            return
+        full_w, full_h = img.size
+        crop_top = int(full_h * 0.78)
+        view = img.crop((0, crop_top, full_w, full_h))
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"采集种子图标 - {name}")
+        layout = QVBoxLayout(dialog)
+        tip = QLabel(
+            "请确保手机已打开种子栏（点击空地后底部出现作物栏），\n"
+            f"然后在下方截图中点击「{name}」种子图标的中心（不要点数量数字）。"
+        )
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+        scale = min(860 / view.width, 560 / view.height, 1.0)
+        shown_w, shown_h = max(1, int(view.width * scale)), max(1, int(view.height * scale))
+        shown = view.resize((shown_w, shown_h), Image.Resampling.LANCZOS)
+        shown.save(SHOTS_DIR / "calib_preview.png")
+        label = QLabel()
+        label.setPixmap(QPixmap(str(SHOTS_DIR / "calib_preview.png")))
+        label.setFixedSize(shown_w, shown_h)
+        label.setCursor(Qt.CursorShape.CrossCursor)
+        layout.addWidget(label, 0, Qt.AlignmentFlag.AlignHCenter)
+        row = QHBoxLayout()
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(dialog.reject)
+        row.addStretch(1)
+        row.addWidget(cancel)
+        layout.addLayout(row)
+
+        def on_click(event) -> None:
+            x = int(event.position().x() / scale)
+            y = int(event.position().y() / scale) + crop_top
+            if y < int(full_h * 0.82):
+                QMessageBox.information(dialog, "提示", "请点击画面底部种子栏里的作物图标。")
+                return
+            try:
+                path = crops.save_seed_icon(img, name, x, y)
+            except OSError as exc:
+                QMessageBox.warning(dialog, "采集失败", str(exc))
+                return
+            self.cfg.crop_name = name
+            self.cfg.save()
+            self._append_log(f"已保存「{name}」种子图标模板：{path}")
+            self._update_seed_status()
+            QMessageBox.information(dialog, "完成", f"已保存「{name}」的种子图标模板。")
+            dialog.accept()
+
+        label.mousePressEvent = on_click  # type: ignore[method-assign]
+        dialog.exec()
 
     def _read_unlocked(self) -> int:
         try:
@@ -279,6 +398,8 @@ class MainWindow(QMainWindow):
         cfg.click_interval_ms = int(self.spin_click.value())
         cfg.auto_launch = bool(self.chk_launch.isChecked())
         cfg.friend_tour_limit = int(self.spin_friend_limit.value())
+        cfg.crop_name = self._current_crop_name()
+        cfg.maturity_seconds = int(self.spin_maturity.value())
         cfg.save()
         # 更新/写入校准文件的已解锁地块数
         try:

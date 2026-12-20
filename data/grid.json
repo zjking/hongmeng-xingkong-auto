@@ -1,5 +1,8 @@
 {
   "unlocked_count": 20,
-  "screen": [1320, 2848],
+  "screen": [
+    1320,
+    2848
+  ],
   "note": "HUAWEI Mate 80 Pro Max（HarmonyOS 7 / 1320x2848）实测：4 列 x 5 行已解锁 + 第 6 行 4 块未解锁；运行时通过画面模板动态识别当前视角，不依赖固定坐标。"
 }

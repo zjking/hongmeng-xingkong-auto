@@ -6,6 +6,10 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
+import numpy as np
+
+from . import crops
 from .config import Config, LOGS_DIR, STAR_BUNDLE
 from .device import HdcDevice, HdcError
 from .vision import Vision, imread
@@ -34,6 +38,7 @@ class AutomationEngine:
         self.device = HdcDevice(cfg.hdc_path, cfg.device)
         self.vision = Vision()
         self.unlocked_count = 20
+        self.use_visual = crops.has_mature_template(cfg.crop_name)
         self._load_calibration()
 
     # ---------- 基础 ----------
@@ -129,15 +134,32 @@ class AutomationEngine:
             self.sleep(0.7)
 
     # ---------- 收获 ----------
+    def _click_basket_until_closed(self) -> int:
+        """不断点击底部收获篮，直到面板自动关闭（游戏在最后一块收完后面板会关闭）。"""
+        clicks = 0
+        limit = max(26, self.unlocked_count + 6)
+        while clicks < limit and not self.stop_event.is_set():
+            img, state, _ = self.screenshot_state()
+            if not state["basket"] or state["basket_center"] is None:
+                break
+            self.device.click(*state["basket_center"])
+            clicks += 1
+            self.sleep(max(0.40, self.cfg.click_interval_ms / 1000 - 0.30))
+        self.sleep(0.5)
+        img, state, _ = self.screenshot_state()
+        if state["basket"]:
+            self._tap_background()
+            self.sleep(0.6)
+        return clicks
+
     def harvest_all(self, img, flowers: list[dict]) -> bool:
-        """点击成熟花盘 -> 连点收获篮。返回是否全部收完。"""
+        """点击成熟花盘打开收获篮，然后逐次点击直到全部收完。"""
         if not flowers:
             return True
         total = len(flowers)
         self._status(f"发现 {total} 块成熟作物，开始收获")
         self._log(f"成熟作物 {total} 块：{[ (f['x'], f['y']) for f in flowers][:6]} ...")
 
-        # 选一个花盘点开收获面板；失败则换下一个
         opened = False
         for f in sorted(flowers, key=lambda it: -it["score"])[:4]:
             self.device.click(f["x"], f["y"])
@@ -146,7 +168,6 @@ class AutomationEngine:
             if state["basket"]:
                 opened = True
                 break
-            # 可能点到了空地/其它，点空白恢复后再试
             self._tap_background()
             self.sleep(0.55)
         if not opened:
@@ -154,55 +175,100 @@ class AutomationEngine:
             self._dismiss_overlay()
             return False
 
-        for round_no in range(3):
+        clicks = self._click_basket_until_closed()
+        if clicks <= 0:
+            self._log("收获篮未能生效（点击 0 次）")
+            return False
+        self._status("收获完成")
+        self._log(f"收获完成：连点收获篮 {clicks} 次")
+        return True
+
+    # ---------- 通用（不依赖作物外观）：点地块看反应 ----------
+    def _plot_candidates(self, img) -> list[tuple[int, int]]:
+        g = self.vision.guess_plot_point(img)
+        if not g:
+            return []
+        gx, gy = g
+        h, w = img.shape[:2]
+        raw = [
+            (gx, gy),
+            (gx - 45, gy - 18),
+            (gx + 45, gy + 18),
+            (gx - 80, gy + 40),
+            (gx + 80, gy - 40),
+            (gx, gy - 45),
+            (gx, gy + 45),
+        ]
+        return [(x, y) for x, y in raw if 20 < x < w - 20 and 20 < y < h - 20]
+
+    @staticmethod
+    def _local_changed(before, after, x: int, y: int) -> bool:
+        h, w = before.shape[:2]
+        x0, x1 = max(0, x - 420), min(w, x + 420)
+        y0, y1 = max(0, y - 480), min(h, y + 180)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        diff = cv2.absdiff(before[y0:y1, x0:x1], after[y0:y1, x0:x1]).max(axis=2)
+        return int((diff > 45).sum()) > 2500
+
+    def probe_state(self) -> str:
+        """点击一块地看游戏反应：basket=成熟，seedbar=空地，其它弹层=生长中。"""
+        img, state, _ = self.screenshot_state()
+        if not state["clean"]:
+            return "unknown"
+        for x, y in self._plot_candidates(img):
+            if self.stop_event.is_set():
+                return "unknown"
+            self.device.click(x, y)
+            self.sleep(0.75)
+            img2, st, _ = self.screenshot_state()
+            if st["basket"]:
+                self._tap_background()
+                self.sleep(0.55)
+                return "mature"
+            if st["seedbar"]:
+                self._tap_background()
+                self.sleep(0.55)
+                return "empty"
+            if self._local_changed(img, img2, x, y):
+                # 打开了倒计时/其它弹层，点空白关闭
+                self._tap_background()
+                self.sleep(0.55)
+                return "growing"
+            # 画面没变化：可能点到了空地外的缝隙，换下一个候选点
+        return "unknown"
+
+    def harvest_generic(self) -> bool:
+        """不依赖作物外观的收获：点地块打开收获篮，逐次点篮子直到面板自动关闭。"""
+        img, state, _ = self.screenshot_state()
+        if not state["clean"]:
+            return False
+        for x, y in self._plot_candidates(img):
             if self.stop_event.is_set():
                 return False
-            # 重新数一遍剩余成熟花，避免多收/漏收
-            img, state, _ = self.screenshot_state()
-            remaining = self.vision.find_mature_flowers(img) if state["basket"] else []
-            count = max(1, len(remaining)) if round_no == 0 else len(remaining)
-            if not state["basket"]:
-                break
-            basket_xy = state["basket_center"] or (670, 2570)
-            self._log(
-                f"收获第 {round_no + 1} 轮：连点收获篮 {count} 次 @ {basket_xy}，间隔 {self.cfg.click_interval_ms}ms"
-            )
-            for i in range(count):
-                if self.stop_event.is_set():
-                    return False
-                self.device.click(*basket_xy)
-                if i + 1 < count and self.sleep(self.cfg.click_interval_ms / 1000):
-                    return False
-            self.sleep(1.1)
-            # 关闭可能残留的收获面板
-            self._dismiss_overlay()
-            self.sleep(0.5)
-            img, state, _ = self.screenshot_state()
-            if not state["garden"]:
-                self._log("收获后未回到干净花园")
-                return False
-            left = self.vision.find_mature_flowers(img)
-            if not left:
-                self._status("收获完成")
-                self._log(f"收获完成（{total} 块）")
-                return True
-            self._log(f"本轮后仍有 {len(left)} 块成熟，继续处理")
-            # 重新点开收获面板
-            if not self._open_basket(left):
-                return False
-        img, state, _ = self.screenshot_state()
-        return state["garden"] and not self.vision.find_mature_flowers(img)
-
-    def _open_basket(self, flowers: list[dict]) -> bool:
-        for f in sorted(flowers, key=lambda it: -it["score"])[:3]:
-            self.device.click(f["x"], f["y"])
+            self.device.click(x, y)
             self.sleep(0.75)
-            _, state, _ = self.screenshot_state()
-            if state["basket"]:
-                return True
-            self._tap_background()
-            self.sleep(0.5)
-        return False
+            img2, st, _ = self.screenshot_state()
+            if st["basket"]:
+                break
+            if st["seedbar"]:
+                self._tap_background()
+                self.sleep(0.55)
+                return False
+            if self._local_changed(img, img2, x, y):
+                self._tap_background()
+                self.sleep(0.55)
+                return False
+        else:
+            return False
+        self._status("发现成熟作物，开始收获")
+        clicks = self._click_basket_until_closed()
+        if clicks <= 0:
+            self._log("通用收获：收获篮未能生效（点击 0 次）")
+            return False
+        self._status("收获完成")
+        self._log(f"通用收获完成：连点收获篮 {clicks} 次")
+        return True
 
     # ---------- 播种 ----------
     def plant_all(self) -> bool:
@@ -250,10 +316,39 @@ class AutomationEngine:
             return False
 
         count = self.unlocked_count
-        _, state, _ = self.screenshot_state()
-        seed_xy = state["seedbar_center"] or self.cfg.seed_icon_hint
+        img, state, _ = self.screenshot_state()
+        seed_xy, seed_score = self.vision.find_seed_icon(img, self.cfg.crop_name)
+        if seed_xy is None:
+            self._log(
+                f"种子栏中暂未找到「{self.cfg.crop_name}」图标（匹配度 {seed_score:.2f}），尝试滑动种子栏"
+            )
+            y = int(img.shape[0] * 0.877)
+            for direction in (-1, 1):
+                for _ in range(4):
+                    if direction < 0:
+                        self.device.swipe(980, y, 480, y, 900)
+                    else:
+                        self.device.swipe(480, y, 980, y, 900)
+                    self.sleep(0.6)
+                    img, state, _ = self.screenshot_state()
+                    seed_xy, seed_score = self.vision.find_seed_icon(img, self.cfg.crop_name)
+                    if seed_xy is not None:
+                        break
+                if seed_xy is not None:
+                    break
+        if seed_xy is None:
+            if not crops.seed_template_exists(self.cfg.crop_name):
+                self._log(
+                    f"作物「{self.cfg.crop_name}」尚未配置种子图标：请在图形界面点击「采集种子图标」完成校准"
+                )
+            else:
+                self._log(f"在当前种子栏未找到「{self.cfg.crop_name}」图标（匹配度 {seed_score:.2f}）")
+            self._dismiss_overlay()
+            return False
         self._status(f"开始播种 {count} 块地")
-        self._log(f"种子栏已打开：连点 {self.cfg.crop_name} 图标 {count} 次 @ {seed_xy}")
+        self._log(
+            f"种子栏已打开：连点 {self.cfg.crop_name} 图标 {count} 次 @ {seed_xy}（匹配度 {seed_score:.2f}）"
+        )
         for i in range(count):
             if self.stop_event.is_set():
                 return False
@@ -433,7 +528,7 @@ class AutomationEngine:
                 self.sleep(1.5)
                 img = imread(self.device.screenshot("friend"))
                 st = self.vision.detect_state(img)
-                if st["garden"] or st["go_score"] >= 0.86:
+                if st["garden"]:
                     break
         except HdcError:
             pass
@@ -441,29 +536,12 @@ class AutomationEngine:
         self._log(f"好友巡游结束，共采集约 {total} 朵")
         return total
 
-    # ---------- 探测 / 主循环 ----------
-    def probe_empty(self) -> str:
-        """点一个地块看反应，返回 empty / mature / unknown(生长中或其它弹层)。"""
-        img, state, _ = self.screenshot_state()
-        if not state["clean"]:
-            return "unknown"
-        point = self.vision.guess_plot_point(img)
-        if point is None:
-            return "unknown"
-        self.device.click(*point)
-        self.sleep(0.8)
-        _, state, _ = self.screenshot_state()
-        if state["seedbar"]:
-            self._tap_background()
-            self.sleep(0.6)
-            return "empty"
-        if state["basket"]:
-            self._tap_background()
-            self.sleep(0.6)
-            return "mature"
-        self._tap_background()
-        self.sleep(0.6)
-        return "unknown"
+    # ---------- 主循环 ----------
+    def _after_harvest_plant(self) -> bool:
+        """收获或空地确认后：清理页面并执行播种，返回是否成功。"""
+        if not self.ensure_garden():
+            return False
+        return self.plant_all()
 
     def run_forever(self) -> None:
         """自动种植主循环：收获成熟 -> 播种 -> 等待成熟，循环往复。"""
@@ -475,11 +553,13 @@ class AutomationEngine:
             self._log(f"连接失败：{exc}")
             return
 
+        self.use_visual = crops.has_mature_template(self.cfg.crop_name)
         next_check = 0.0
         waiting_since: float | None = None
         self._status("运行中")
         self._log(
             f"自动循环启动：{self.cfg.crop_name}，成熟 {self.cfg.maturity_seconds} 秒，"
+            f"识别方式：{'视觉模板' if self.use_visual else '点地块探测'}，"
             f"点击间隔 {self.cfg.click_interval_ms} ms，已解锁地块 {self.unlocked_count} 块"
         )
         while not self.stop_event.is_set():
@@ -500,48 +580,63 @@ class AutomationEngine:
                     next_check = time.time() + 5
                     continue
 
-                flowers = self.vision.find_mature_flowers(img)
-                if flowers:
-                    waiting_since = None
-                    self._log(f"检测到 {len(flowers)} 朵成熟向日葵")
-                    if not self.harvest_all(img, flowers):
-                        if self.stop_event.is_set():
-                            break
-                        next_check = time.time() + max(8, self.cfg.check_interval)
-                        continue
-                    if not self.ensure_garden():
-                        next_check = time.time() + 5
-                        continue
-                    if self.plant_all():
-                        waiting_since = time.time()
-                        next_check = waiting_since + self.cfg.maturity_seconds + 2
-                    else:
-                        next_check = time.time() + max(8, self.cfg.check_interval)
-                    continue
-
-                # 没有成熟花：区分 生长中 / 空地
-                if waiting_since is None or time.time() - waiting_since > self.cfg.maturity_seconds + 90:
-                    self._status("探查花园状态")
-                    probe = self.probe_empty()
-                    self._log(f"花园探测结果：{probe}")
-                    if probe == "empty":
-                        if self.plant_all():
+                if self.use_visual:
+                    flowers = self.vision.find_mature_flowers(img)
+                    if flowers:
+                        waiting_since = None
+                        self._log(f"检测到 {len(flowers)} 朵成熟{self.cfg.crop_name}")
+                        if not self.harvest_all(img, flowers):
+                            if self.stop_event.is_set():
+                                break
+                            next_check = time.time() + max(8, self.cfg.check_interval)
+                            continue
+                        if self._after_harvest_plant():
                             waiting_since = time.time()
                             next_check = waiting_since + self.cfg.maturity_seconds + 2
                         else:
                             next_check = time.time() + max(8, self.cfg.check_interval)
                         continue
-                    if probe == "mature":
-                        next_check = time.time() + 1
+                    # 视觉路径下：等待期内不反复探测
+                    if waiting_since is not None and now < waiting_since + self.cfg.maturity_seconds + 90:
+                        next_check = time.time() + self.cfg.check_interval
+                        self._status("等待作物成熟")
                         continue
-                    # 生长中：检查更频繁些
-                    waiting_since = waiting_since or time.time()
-                    next_check = time.time() + min(self.cfg.check_interval, 15)
-                    self._status("等待作物成熟")
-                    continue
+                else:
+                    # 非向日葵等无外观模板作物：播种后按成熟时间等待
+                    if waiting_since is not None and now < waiting_since + self.cfg.maturity_seconds:
+                        next_check = waiting_since + self.cfg.maturity_seconds + 2
+                        self._status("等待作物成熟")
+                        continue
 
-                next_check = time.time() + self.cfg.check_interval
-                self._status("等待作物成熟")
+                # 到了检查时间或刚启动：点地块探测成熟/空地/生长中
+                self._status("探查花园状态")
+                probe = self.probe_state()
+                self._log(f"花园探测结果：{probe}")
+                if probe == "mature":
+                    waiting_since = None
+                    ok = self.harvest_generic()
+                    if not ok and self.use_visual:
+                        # 兜底：视觉模板再试一次
+                        img2, st2, _ = self.screenshot_state()
+                        if st2["clean"]:
+                            fl = self.vision.find_mature_flowers(img2)
+                            ok = bool(fl) and self.harvest_all(img2, fl)
+                    if ok and self._after_harvest_plant():
+                        waiting_since = time.time()
+                        next_check = waiting_since + self.cfg.maturity_seconds + 2
+                    else:
+                        next_check = time.time() + max(8, self.cfg.check_interval)
+                elif probe == "empty":
+                    if self.plant_all():
+                        waiting_since = time.time()
+                        next_check = waiting_since + self.cfg.maturity_seconds + 2
+                    else:
+                        next_check = time.time() + max(8, self.cfg.check_interval)
+                else:
+                    # growing / unknown：等待后继续检查
+                    waiting_since = waiting_since or time.time()
+                    next_check = time.time() + self.cfg.check_interval
+                    self._status("等待作物成熟")
             except HdcError as exc:
                 self._log(f"HDC 错误：{exc}")
                 self._status("连接异常，重试中")
@@ -562,15 +657,23 @@ class AutomationEngine:
         self.connect()
         if not self.ensure_garden():
             return False
+        self.use_visual = crops.has_mature_template(self.cfg.crop_name)
         img, state, _ = self.screenshot_state()
-        flowers = self.vision.find_mature_flowers(img)
-        if flowers:
-            if not self.harvest_all(img, flowers):
+        if not state["clean"]:
+            self._dismiss_overlay()
+            img, state, _ = self.screenshot_state()
+        if self.use_visual:
+            flowers = self.vision.find_mature_flowers(img)
+            if flowers:
+                if not self.harvest_all(img, flowers):
+                    return False
+                return self._after_harvest_plant()
+        probe = self.probe_state()
+        self._log(f"花园探测结果：{probe}")
+        if probe == "mature":
+            if not self.harvest_generic():
                 return False
-            if not self.ensure_garden():
-                return False
-            return self.plant_all()
-        probe = self.probe_empty()
+            return self._after_harvest_plant()
         if probe == "empty":
             return self.plant_all()
         self._log(f"当前花园无需操作（probe={probe}）")

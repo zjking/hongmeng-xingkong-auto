@@ -3,7 +3,8 @@
 针对 **HUAWEI Mate 80 Pro Max（SGT-AL10，HarmonyOS 7.0.0.130，1320×2848）** 实测开发的 Windows 端自动化工具。  
 通过 **HDC 直连手机**，不依赖特定固定坐标：用多尺度模板匹配识别成熟向日葵，用模板识别收获篮 / 种子栏 / 大剪刀面板，自动完成：
 
-- **自家花园**：自动收获成熟向日葵 → 自动播种 20 块地 → 等待成熟 → 循环往复
+- **自家花园**：自动收获成熟作物 → 自动播种 20 块地 → 等待成熟 → 循环往复
+- **自定义作物**：下拉选择预设作物或输入自定义名称 + 成熟时间；内置黄色/彩色向日葵、白色/粉色初心蕊种子图标，其它作物可在界面采集一次种子图标后使用
 - **好友花园**：采集当前好友全部可采花；或自动巡游好友列表依次采集
 - 自动拉起鸿蒙星空、自动关闭弹层、运行日志与实时截图预览
 
@@ -60,6 +61,13 @@ cd /d Y:\ZCode_Project\server_ops\starfriend_auto
 :: 持续自动循环（收获→播种→等待成熟）
 Y:\AI_Project\Dev_Env\venv-xingkong\Scripts\python.exe cli.py --loop
 
+:: 指定作物运行（成熟时间自动按内置表填充）
+Y:\AI_Project\Dev_Env\venv-xingkong\Scripts\python.exe cli.py --loop --crop 彩色向日葵
+Y:\AI_Project\Dev_Env\venv-xingkong\Scripts\python.exe cli.py --once --crop 白色初心蕊
+
+:: 查看内置作物列表
+Y:\AI_Project\Dev_Env\venv-xingkong\Scripts\python.exe cli.py --list-crops
+
 :: 只执行一轮
 Y:\AI_Project\Dev_Env\venv-xingkong\Scripts\python.exe cli.py --once
 
@@ -70,7 +78,21 @@ Y:\AI_Project\Dev_Env\venv-xingkong\Scripts\python.exe cli.py --collect-friend
 Y:\AI_Project\Dev_Env\venv-xingkong\Scripts\python.exe cli.py --tour-friends 23
 ```
 
-可选参数：`--maturity 60`（成熟秒数）、`--interval 10`（轮询秒数）、`--click-ms 850`（点击间隔毫秒）、`--unlocked 20`（已解锁地块数）、`--device <HDC序列号>`。
+可选参数：`--crop 作物名`、`--maturity 60`（成熟秒数）、`--interval 10`（轮询秒数）、`--click-ms 850`（点击间隔毫秒）、`--unlocked 20`（已解锁地块数）、`--device <HDC序列号>`。
+
+## 自定义要种植的植物
+
+界面「种植参数 → 循环作物」下拉框可选择预设作物（黄色向日葵 / 彩色向日葵 / 白色初心蕊 / 粉色初心蕊 / 粉色筑梦花 / 蓝色筑梦花 / 紫色听海铃 / 蓝色听海铃 / 珊瑚星云球 / 彩色星云球），也可以直接输入任意自定义作物名，并手动填写成熟时间（秒）。
+
+- **已内置种子图标的作物**：黄色向日葵、彩色向日葵、白色初心蕊、粉色初心蕊，选好后直接开始即可，程序会在种子栏自动定位对应图标并播种。
+- **其它作物或自定义作物**：先点「采集种子图标」——
+  1. 在手机点击一块空地，让底部种子栏出现并显示目标作物图标；
+  2. 在电脑弹窗截图中点击该作物图标的中心；
+  3. 程序保存该作物的种子图标模板后，即可自动识别并播种（种子栏滚动后也能自动滑动查找）。
+- **成熟识别方式**：
+  - 黄色向日葵：使用花盘模板视觉识别（支持相机缩放后的多尺度识别）；
+  - 其它作物：与外观无关——程序会点一下地块，通过弹出的是「收获篮 / 种子栏 / 倒计时」来判断成熟、空地或生长中，再决定收获或等待。
+- 成熟时间参考：黄色向日葵 60 秒、彩色向日葵 180 秒、白色/粉色初心蕊 900 秒、粉色/蓝色筑梦花 1800 秒、紫色/蓝色听海铃 3600 秒、珊瑚/彩色星云球 7200 秒（以游戏实际为准，可在界面修改）。
 
 ## 实测记录（2026-12-20）
 

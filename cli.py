@@ -15,15 +15,30 @@ def main() -> int:
     ap.add_argument("--collect-friend", action="store_true", help="采集当前所在好友花园的全部成熟花")
     ap.add_argument("--tour-friends", type=int, default=None, metavar="N", help="依次巡游最多 N 位好友并自动采集")
     ap.add_argument("--device", default="", help="HDC 设备序列号（留空自动选择）")
+    ap.add_argument("--crop", default="", help="要循环种植的作物名称，例如 黄色向日葵 / 彩色向日葵 / 白色初心蕊")
+    ap.add_argument("--list-crops", action="store_true", help="列出内置作物及成熟时间")
     ap.add_argument("--maturity", type=int, default=None, help="作物成熟时间（秒）")
     ap.add_argument("--interval", type=int, default=None, help="轮询间隔（秒）")
     ap.add_argument("--click-ms", type=int, default=None, help="连点间隔（毫秒）")
     ap.add_argument("--unlocked", type=int, default=None, help="已解锁地块数量")
     args = ap.parse_args()
 
+    from xingkong import crops
+
+    if args.list_crops:
+        for name, seconds in crops.PRESET_CROPS:
+            mark = "有种子图标" if crops.seed_template_exists(name) else "需采集种子图标"
+            print(f"{name}\t{seconds} 秒\t{mark}")
+        return 0
+
     cfg = Config.load()
     if args.device:
         cfg.device = args.device
+    if args.crop:
+        cfg.crop_name = args.crop.strip()
+        seconds = crops.preset_maturity(cfg.crop_name)
+        if seconds is not None and args.maturity is None:
+            cfg.maturity_seconds = seconds
     if args.maturity is not None:
         cfg.maturity_seconds = args.maturity
     if args.interval is not None:

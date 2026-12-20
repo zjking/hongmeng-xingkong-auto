@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from .config import TEMPLATES_DIR
+from .crops import all_seed_template_paths, seed_template_path
 
 
 def imread(path: str | Path):
@@ -26,20 +27,37 @@ def load_template(name: str):
 
 
 class Vision:
-    FLOWER_SCALES = (0.86, 0.90, 0.94, 0.98, 1.02, 1.06, 1.10)
+    # 场景相机可缩放，向日葵成熟模板用多尺度覆盖常见缩放范围
+    FLOWER_SCALES = (0.75, 0.85, 0.95, 1.05, 1.15, 1.25, 1.35, 1.45, 1.55)
     FLOWER_THRESHOLD = 0.60
-    FLOWER_MIN_DIST = 58
+    FLOWER_MIN_DIST = 68
 
     def __init__(self, templates_dir: str | Path = TEMPLATES_DIR):
         self.dir = Path(templates_dir)
         self.flower = load_template("flower_head.png")
         self.go_space = load_template("go_space.png")
+        self.friend_button = load_template("friend_button.png")
         self.basket = load_template("basket.png")
         self.seedbar = load_template("seedbar_sunflower.png")
         self.scissors_mask = cv2.imread(str(self.dir / "scissors_mask.png"), cv2.IMREAD_GRAYSCALE)
         if self.scissors_mask is None:
             raise FileNotFoundError("缺少模板：scissors_mask.png")
         self.big_scissors = load_template("big_scissors.png")
+        self._seed_cache: dict[Path, tuple[float, object]] = {}
+
+    def _load_seed(self, path: Path):
+        try:
+            stamp = path.stat().st_mtime_ns
+        except OSError:
+            return None
+        cached = self._seed_cache.get(path)
+        if cached and cached[0] == stamp:
+            return cached[1]
+        tpl = cv2.imread(str(path))
+        if tpl is None:
+            return None
+        self._seed_cache[path] = (stamp, tpl)
+        return tpl
 
     # ---------- 基础 ----------
     @staticmethod
@@ -63,15 +81,28 @@ class Vision:
         basket_score, bx, by = self.match(
             img_bgr, self.basket, (int(w * 0.20), int(h * 0.80), int(w * 0.80), h)
         )
-        seed_score, sx, sy = self.match(
-            img_bgr, self.seedbar, (0, int(h * 0.80), int(w * 0.55), h)
+        # 种子栏是屏幕固定 UI：只要任意一种已保存的作物种子图标出现在底部区域，即认为种子栏打开
+        seed_score, sx, sy = 0.0, None, None
+        region = (int(w * 0.03), int(h * 0.82), int(w * 0.97), h)
+        for path in all_seed_template_paths():
+            tpl = self._load_seed(path)
+            if tpl is None:
+                continue
+            sc, cx, cy = self.match(img_bgr, tpl, region)
+            if sc > seed_score:
+                seed_score, sx, sy = sc, cx, cy
+        if seed_score < 0.5:
+            sc, cx, cy = self.match(img_bgr, self.seedbar, region)
+            if sc > seed_score:
+                seed_score, sx, sy = sc, cx, cy
+        # 自家花园用屏幕固定的“好友”按钮模板判断，不受场景相机缩放/平移影响
+        garden_score, gx, gy = self.match(
+            img_bgr, self.friend_button, (int(w * 0.78), int(h * 0.80), w, int(h * 0.98))
         )
-        go_score, gx, gy = self.match(
-            img_bgr, self.go_space, (int(w * 0.20), int(h * 0.28), int(w * 0.80), int(h * 0.45))
-        )
+        garden = garden_score >= 0.72
         return {
-            "garden": go_score >= 0.86,
-            "go_score": go_score,
+            "garden": garden,
+            "go_score": garden_score,
             "go_center": (gx, gy) if gx is not None else None,
             "basket": basket_score >= 0.75,
             "basket_score": basket_score,
@@ -79,8 +110,20 @@ class Vision:
             "seedbar": seed_score >= 0.75,
             "seedbar_score": seed_score,
             "seedbar_center": (sx, sy) if sx is not None else None,
-            "clean": go_score >= 0.86 and basket_score < 0.75 and seed_score < 0.75,
+            "clean": garden and basket_score < 0.75 and seed_score < 0.75,
         }
+
+    def find_seed_icon(self, img_bgr, crop_name: str):
+        """在底部种子栏区域查找指定作物的种子图标，返回 ((x, y), score)。"""
+        path = seed_template_path(crop_name)
+        tpl = self._load_seed(path)
+        if tpl is None:
+            return None, 0.0
+        h, w = img_bgr.shape[:2]
+        sc, cx, cy = self.match(img_bgr, tpl, (int(w * 0.02), int(h * 0.80), int(w * 0.98), h))
+        if sc >= 0.72 and cx is not None:
+            return (cx, cy), sc
+        return None, sc
 
     # ---------- 成熟向日葵检测 ----------
     @staticmethod
