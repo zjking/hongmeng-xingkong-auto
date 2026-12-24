@@ -57,6 +57,11 @@ STAR_BUNDLE = "com.atomicservice.6917586830203553346"
 # 默认设备实测参数（1320x2848）
 DEFAULT_SCREEN = (1320, 2848)
 
+# 作物成熟时间默认与边界（秒，最高支持 24 小时）
+DEFAULT_MATURITY_SECONDS = 60
+MIN_MATURITY_SECONDS = 10
+MAX_MATURITY_SECONDS = 86400
+
 # 防休眠保活间隔默认与边界（秒）
 DEFAULT_KEEP_AWAKE_INTERVAL = 45
 MIN_KEEP_AWAKE_INTERVAL = 3
@@ -302,7 +307,12 @@ class Config:
         self.keep_awake_enabled = _coerce_bool(self.keep_awake_enabled, True)
         self.keep_awake_interval = clamp_keep_awake_interval(self.keep_awake_interval)
         self.auto_launch = _coerce_bool(self.auto_launch, True)
-        self.maturity_seconds = _coerce_int(self.maturity_seconds, 60, 1)
+        self.maturity_seconds = _coerce_int(
+            self.maturity_seconds,
+            DEFAULT_MATURITY_SECONDS,
+            MIN_MATURITY_SECONDS,
+            MAX_MATURITY_SECONDS,
+        )
         self.check_interval = _coerce_int(self.check_interval, 10, 1)
         self.click_interval_ms = _coerce_int(self.click_interval_ms, 850, 100)
         self.max_cycle_retries = _coerce_int(self.max_cycle_retries, 3, 1)

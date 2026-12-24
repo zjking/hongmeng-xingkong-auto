@@ -39,7 +39,9 @@ from xingkong.config import (
     DEFAULT_SCREEN,
     LOGS_DIR,
     MAX_KEEP_AWAKE_INTERVAL,
+    MAX_MATURITY_SECONDS,
     MIN_KEEP_AWAKE_INTERVAL,
+    MIN_MATURITY_SECONDS,
     SHOTS_DIR,
     TEMPLATES_DIR,
     resolve_asset_path,
@@ -1183,7 +1185,7 @@ class MainWindow(QMainWindow):
         form.setContentsMargins(16, 12, 16, 12)
         form.setSpacing(8)
         self.spin_maturity = QSpinBox()
-        self.spin_maturity.setRange(10, 3600)
+        self.spin_maturity.setRange(MIN_MATURITY_SECONDS, MAX_MATURITY_SECONDS)
         self.spin_maturity.setSuffix(" 秒")
         self.spin_interval = QSpinBox()
         self.spin_interval.setRange(2, 300)

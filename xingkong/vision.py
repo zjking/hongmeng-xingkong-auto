@@ -463,21 +463,105 @@ class Vision:
             },
         }
 
+    # 种子图标同系双色防混淆色彩校验阈值（实测同种命中 chroma_diff <= 2.5 / hs_corr >= 0.99，
+    # 6 组同系异色双胞胎 chroma_diff >= 29.7，留足跨屏缩放/压缩余量）
+    SEED_MAX_CHROMA_DIFF = 15.0
+    SEED_MIN_HS_CORR = 0.55
+
+    @staticmethod
+    def _coerce_bgr_uint8(img: object) -> np.ndarray | None:
+        """严格校验图像为非空 3/4 通道 uint8 ndarray；4 通道 BGRA 自动裁剪 Alpha，异常返回 None。"""
+        if not isinstance(img, np.ndarray):
+            return None
+        if img.size == 0 or img.ndim != 3:
+            return None
+        if img.shape[0] <= 0 or img.shape[1] <= 0 or img.shape[2] not in (3, 4):
+            return None
+        if img.dtype != np.uint8:
+            return None
+        if img.shape[2] == 4:
+            return np.ascontiguousarray(img[:, :, :3])
+        return img
+
+    @staticmethod
+    def _seed_color_fidelity(patch_bgr: np.ndarray, tpl_bgr: np.ndarray) -> tuple[float, float]:
+        """计算种子图标中心花朵区（裁剪四周 16% 背景边）的 CIE Lab 色度距离与 HSV 色相饱和度直方图相关性。"""
+        p_norm = Vision._coerce_bgr_uint8(patch_bgr)
+        t_norm = Vision._coerce_bgr_uint8(tpl_bgr)
+        if p_norm is None or t_norm is None:
+            return 999.0, -1.0
+        th, tw = t_norm.shape[:2]
+        if th < 4 or tw < 4:
+            return 999.0, -1.0
+        if p_norm.shape[:2] != (th, tw):
+            p_norm = cv2.resize(p_norm, (tw, th), interpolation=cv2.INTER_AREA)
+        my = int(round(th * 0.16))
+        mx = int(round(tw * 0.16))
+        if th - 2 * my < 8 or tw - 2 * mx < 8:
+            c1, c2 = p_norm, t_norm
+        else:
+            c1 = p_norm[my : th - my, mx : tw - mx]
+            c2 = t_norm[my : th - my, mx : tw - mx]
+
+        lab1 = cv2.cvtColor(c1, cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab2 = cv2.cvtColor(c2, cv2.COLOR_BGR2LAB).astype(np.float32)
+        da = lab1[..., 1] - lab2[..., 1]
+        db = lab1[..., 2] - lab2[..., 2]
+        chroma_diff = float(np.mean(np.sqrt(da * da + db * db)))
+
+        hsv1 = cv2.cvtColor(c1, cv2.COLOR_BGR2HSV)
+        hsv2 = cv2.cvtColor(c2, cv2.COLOR_BGR2HSV)
+        m1 = (hsv1[..., 1] > 25).astype(np.uint8) * 255
+        m2 = (hsv2[..., 1] > 25).astype(np.uint8) * 255
+        cnt1 = cv2.countNonZero(m1)
+        cnt2 = cv2.countNonZero(m2)
+        if cnt1 >= 20 and cnt2 >= 20:
+            h1 = cv2.calcHist([hsv1], [0, 1], m1, [24, 12], [0, 180, 0, 256])
+            h2 = cv2.calcHist([hsv2], [0, 1], m2, [24, 12], [0, 180, 0, 256])
+            cv2.normalize(h1, h1, 0, 1, cv2.NORM_MINMAX)
+            cv2.normalize(h2, h2, 0, 1, cv2.NORM_MINMAX)
+            hs_corr = float(cv2.compareHist(h1, h2, cv2.HISTCMP_CORREL))
+        elif cnt1 < 20 and cnt2 < 20:
+            hs_corr = 1.0
+        else:
+            hs_corr = 0.0
+
+        if not (math.isfinite(chroma_diff) and math.isfinite(hs_corr)):
+            return 999.0, -1.0
+        return chroma_diff, hs_corr
+
     def find_seed_icon(self, img_bgr: np.ndarray, crop_name: str):
-        """在底部种子栏区域多尺度查找指定作物的种子图标，返回 ((x, y), score)。"""
+        """在底部种子栏区域多尺度严格彩色查找指定作物的种子图标，返回 ((x, y), score)。
+
+        禁用灰度/边缘降级，并叠加中心花朵区 CIE Lab 色度距离与 HSV 色相-饱和度直方图复核，
+        杜绝同系异色作物（如白/粉初心蕊、粉/蓝筑梦花、紫/蓝听海铃、珊瑚/彩色星云球、黄/红时光珀）误匹配。
+        """
+        if not isinstance(crop_name, str) or not crop_name.strip():
+            return None, 0.0
+        norm_img = self._coerce_bgr_uint8(img_bgr)
+        if norm_img is None:
+            return None, 0.0
         path = seed_template_path(crop_name, templates_dir=self.dir)
         if not path.is_file():
             return None, 0.0
-        h, w = img_bgr.shape[:2]
+        h, w = norm_img.shape[:2]
         metrics = ScreenMetrics(w, h)
         roi = metrics.bottom_band_roi(0.01, 0.99, top_dist_from_bottom_base=650, bottom_dist_from_bottom_base=0)
         res = self.match_multi(
-            img_bgr,
+            norm_img,
             paths=[path],
             region=roi,
             scales=self.ui_scales,
+            allow_fallback=False,
         )
-        if res.found and res.center is not None:
+        if res.found and res.center is not None and res.bbox is not None:
+            bx0, by0, bx1, by1 = res.bbox
+            patch = norm_img[max(0, by0) : min(h, by1), max(0, bx0) : min(w, bx1)]
+            tpl_bgr = self.pool.get_scaled_from_path(path, screen_w=w, scale=res.scale, mode="bgr")
+            if tpl_bgr is not None:
+                chroma_diff, hs_corr = self._seed_color_fidelity(patch, tpl_bgr)
+                if chroma_diff > self.SEED_MAX_CHROMA_DIFF or hs_corr < self.SEED_MIN_HS_CORR:
+                    return None, 0.0
             return res.center, float(res.score)
         return None, float(res.rejected_score)
 

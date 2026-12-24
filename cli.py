@@ -8,7 +8,9 @@ from pathlib import Path
 from xingkong.config import (
     Config,
     MAX_KEEP_AWAKE_INTERVAL,
+    MAX_MATURITY_SECONDS,
     MIN_KEEP_AWAKE_INTERVAL,
+    MIN_MATURITY_SECONDS,
     VALID_CONNECTION_MODES,
 )
 from xingkong.device import HdcDevice, format_duration_cn, parse_wireless_endpoint
@@ -155,7 +157,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--crop", default="", help="要循环种植的作物名称，例如 黄色向日葵 / 彩色向日葵 / 白色初心蕊")
     ap.add_argument("--list-crops", action="store_true", help="列出内置作物及成熟时间")
-    ap.add_argument("--maturity", type=int, default=None, help="作物成熟时间（秒）")
+    ap.add_argument(
+        "--maturity",
+        type=int,
+        default=None,
+        help=f"作物成熟时间（秒，范围 {MIN_MATURITY_SECONDS}~{MAX_MATURITY_SECONDS}）",
+    )
     ap.add_argument("--interval", type=int, default=None, help="轮询间隔（秒）")
     ap.add_argument("--click-ms", type=int, default=None, help="连点间隔（毫秒）")
     ap.add_argument("--unlocked", type=int, default=None, help="已解锁地块数量")
@@ -182,6 +189,12 @@ def main(argv: list[str] | None = None) -> int:
     ):
         ap.error(
             f"--keep-awake-interval 必须在 {MIN_KEEP_AWAKE_INTERVAL}~{MAX_KEEP_AWAKE_INTERVAL} 秒之间"
+        )
+    if args.maturity is not None and not (
+        MIN_MATURITY_SECONDS <= args.maturity <= MAX_MATURITY_SECONDS
+    ):
+        ap.error(
+            f"--maturity 必须在 {MIN_MATURITY_SECONDS}~{MAX_MATURITY_SECONDS} 秒之间"
         )
     wireless_host = ""
     wireless_port = 0

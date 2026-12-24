@@ -4,7 +4,7 @@
 
 **HDC 直连 · 跨分辨率自适应 · 解压即用 · 轻快稳定的 HarmonyOS 鸿蒙星空全自动收种与好友巡游助手**
 
-[![Release](https://img.shields.io/badge/Release-v0.5.0-2ea44f?style=flat-square&logo=github)](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.5.0)
+[![Release](https://img.shields.io/badge/Release-v0.5.1-2ea44f?style=flat-square&logo=github)](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.5.1)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/zjking/hongmeng-xingkong-auto/releases)
 [![HarmonyOS](https://img.shields.io/badge/HarmonyOS-HDC%20直连-000000?style=flat-square)](https://github.com/zjking/hongmeng-xingkong-auto)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
@@ -39,8 +39,8 @@
 
 - **🚀 开箱即用，轻快稳定**  
   Windows 免安装版内置 Python 运行环境、PySide6、OpenCV 与 `bin/hdc.exe`，解压即用，无需额外安装环境或依赖。
-- **🌻 自家花园全自动收种 + 自定义作物**  
-  自动识别成熟作物 → 收获 → 播种 → 等待成熟 → 循环往复。内置 10 种常见预设作物（黄色/彩色向日葵、白色/粉色初心蕊已自带种子图标），其他或自定义作物在界面点一次 **「采集种子图标」** 即可识别播种；非向日葵作物采用**与外观无关的点地块探测**判断成熟/空地/生长中，通用稳健。
+- **🌻 自家花园全自动收种 + 12 种内置作物开箱即用**  
+  自动识别成熟作物 → 收获 → 播种 → 等待成熟 → 循环往复。**内置 12 种作物全部预置种子图标**（含黄/彩向日葵、白/粉初心蕊、粉/蓝筑梦花、紫/蓝听海铃、珊瑚/彩色星云球、黄/红时光珀，成熟时间覆盖 **1 分钟 ~ 180 分钟**，成熟时间上限放宽至 **86400 秒 / 24 小时**）；支持**同系双色防混淆匹配加固**，自定义作物在界面点一次 **「采集种子图标」** 即可识别播种。非向日葵作物采用**与外观无关的点地块探测**判断成熟/空地/生长中，通用稳健。
 - **🌙 智能防休眠 / 防锁屏保活**  
   HarmonyOS 7 下通过 `hidumper` 只读探测系统 `ScreenOffTime` 休眠时间并自动换算推荐安全保活间隔（读取失败回退 `45s`，换算范围 `3s~300s`）；**仅在确认处于干净花园且等待成熟阶段**轻点天空安全点 `(1000, 700)`，严防弹层误触。
 - **🔌 HDC 无线调试（TCP/IP）+ 三模实时监测**  
@@ -60,7 +60,7 @@
 
 ### 方式一：Windows 免安装包（推荐）
 
-前往 **[GitHub Releases](https://github.com/zjking/hongmeng-xingkong-auto/releases)** 下载最新 `XingkongAuto-v0.5.0-Windows-x64.zip`：
+前往 **[GitHub Releases](https://github.com/zjking/hongmeng-xingkong-auto/releases)** 下载最新 `XingkongAuto-v0.5.1-Windows-x64.zip`：
 
 1. **完整解压**压缩包到任意有写入权限的文件夹（切勿只复制 exe 或在压缩包内直接运行）。
 2. **手机开启 USB 调试（3 步）**：
@@ -146,7 +146,7 @@ hongmeng-xingkong-auto/
 ├─ run_loop.bat                    # 双击启动 CLI 循环
 ├─ requirements.txt                # Python 依赖清单
 ├─ xingkong/                       # 核心自动化模块
-│  ├─ __init__.py                  # 版本号（当前 0.5.0）
+│  ├─ __init__.py                  # 版本号（当前 0.5.1）
 │  ├─ config.py                    # 路径、默认参数、配置读写与迁移
 │  ├─ device.py                    # HDC 连接 4 态检测、截图、触控、休眠探测与分辨率预检
 │  ├─ vision.py                    # 多尺度/三级降级模板匹配、页面状态、成熟花、好友标记
@@ -204,6 +204,8 @@ hongmeng-xingkong-auto/
 
 ## 📋 版本更新摘要
 
+- **[v0.5.1](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.5.1)**（2026-12-25）  
+  补齐 8 种新种子图标，**内置 12 种作物全部预置种子图标**（黄/彩向日葵、白/粉初心蕊、粉/蓝筑梦花、紫/蓝听海铃、珊瑚/彩色星云球、黄/红时光珀，成熟时间覆盖 1 分钟~180 分钟）；成熟时间上限放宽至 `86400` 秒（24 小时）；加固 `vision.py` 同系双色防混淆匹配与输入边界防御。
 - **[v0.5.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.5.0)**（2026-12-25）  
   新增手机实时画面 **「获取最新画面」** 一键异步刷新、**HDC 无线调试（TCP/IP）** 自动/USB/无线三模连接及 CLI `--connection-mode` / `--wireless` 参数、连接状态竞争保护与序列号/地址脱敏、GUI 底部公众号悬停二维码浮层。
 - **[v0.4.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.4.0)**（2026-12-24）  
@@ -227,7 +229,7 @@ python scripts/build_release.py
 python scripts/build_release.py --upload
 ```
 
-版本号位于 `xingkong/__init__.py`。推送 `v*` 标签（如 `v0.5.0`）时，GitHub Actions 会自动在 Windows 环境构建免安装 zip 并创建/更新对应 Release。
+版本号位于 `xingkong/__init__.py`。推送 `v*` 标签（如 `v0.5.1`）时，GitHub Actions 会自动在 Windows 环境构建免安装 zip 并创建/更新对应 Release。
 
 ---
 

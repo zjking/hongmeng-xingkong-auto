@@ -19,6 +19,8 @@ PRESET_CROPS: list[tuple[str, int]] = [
     ("蓝色听海铃", 3600),
     ("珊瑚星云球", 7200),
     ("彩色星云球", 7200),
+    ("黄色时光珀", 10800),
+    ("红色时光珀", 10800),
 ]
 
 # 有成熟外观模板的作物可以使用“视觉识别成熟”快速路径；
@@ -28,6 +30,14 @@ PRESET_SLUGS = {
     "彩色向日葵": "seed_colorful_sunflower",
     "白色初心蕊": "seed_white_chuxin",
     "粉色初心蕊": "seed_pink_chuxin",
+    "粉色筑梦花": "seed_pink_zhumeng",
+    "蓝色筑梦花": "seed_blue_zhumeng",
+    "紫色听海铃": "seed_purple_tinghailing",
+    "蓝色听海铃": "seed_blue_tinghailing",
+    "珊瑚星云球": "seed_coral_xingyunqiu",
+    "彩色星云球": "seed_colorful_xingyunqiu",
+    "黄色时光珀": "seed_yellow_shiguangpo",
+    "红色时光珀": "seed_red_shiguangpo",
 }
 MATURE_TEMPLATES = {
     "黄色向日葵": "flower_head.png",
