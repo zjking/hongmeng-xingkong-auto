@@ -11,21 +11,11 @@ from PIL import Image
 
 from . import crops
 from .config import Config, DEFAULT_SCREEN, LOGS_DIR, MIN_KEEP_AWAKE_INTERVAL
-from .device import HdcDevice, HdcError
+from .device import HdcDevice, HdcError, mask_serial
 from .metrics import BASE_METRICS, ScreenMetrics
 from .profiles import DeviceProfile, device_profile_id
 from .recovery import RecoveryLevel, RecoveryManager
 from .vision import Vision, imread
-
-
-def mask_serial(serial: str | None) -> str:
-    """对设备序列号做日志脱敏，避免持久化日志泄露明文序列号。"""
-    raw = "" if serial is None else str(serial).strip()
-    if not raw:
-        return "未知"
-    if len(raw) <= 6:
-        return "***"
-    return f"{raw[:3]}***{raw[-3:]}"
 
 
 def setup_logger() -> logging.Logger:
@@ -57,7 +47,13 @@ class AutomationEngine:
         self.logger = setup_logger()
         self.on_status = on_status or (lambda text: None)
         self.stop_event = threading.Event()
-        self.device = HdcDevice(cfg.hdc_path, cfg.device)
+        self.device = HdcDevice(
+            cfg.hdc_path,
+            cfg.effective_prefer_device(),
+            connection_mode=cfg.connection_mode,
+            wireless_host=cfg.wireless_host,
+            wireless_port=cfg.wireless_port,
+        )
         self.vision = Vision(cfg=cfg)
         self._profiles_dir = profiles_dir
         self._profile_path = profile_path
@@ -267,8 +263,17 @@ class AutomationEngine:
 
     def connect(self) -> str:
         self.device.ensure_hdc()
-        target = self.device.connect(self.cfg.device)
-        if not self.cfg.device:
+        prefer = self.cfg.effective_prefer_device()
+        self.device.target = prefer
+        target = self.device.connect(
+            prefer,
+            connection_mode=self.cfg.connection_mode,
+            wireless_host=self.cfg.wireless_host,
+            wireless_port=self.cfg.wireless_port,
+            auto_connect=True,
+        )
+        # 仅在显式 usb 模式下才自动记忆非 TCP 的 USB 序列号；auto / wireless 模式不把动态设备钉死写入 config.json
+        if not self.cfg.device and self.cfg.connection_mode == "usb" and ":" not in target:
             self.cfg.device = target
             try:
                 self.cfg.save()
@@ -288,7 +293,8 @@ class AutomationEngine:
         self.profile.update_screen_size(size_info.width, size_info.height)
         pid = self.profile.profile_id or device_profile_id(target)
         self._log(
-            f"HDC 已连接（档案：{pid}，设备：{mask_serial(target)}，屏幕：{self.metrics.width}×{self.metrics.height}，来源：{size_info.source or 'fallback'}）"
+            f"HDC 已连接（模式：{self.cfg.connection_mode}，档案：{pid}，设备：{mask_serial(target)}，"
+            f"屏幕：{self.metrics.width}×{self.metrics.height}，来源：{size_info.source or 'fallback'}）"
         )
         return target
 

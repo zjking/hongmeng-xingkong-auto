@@ -9,15 +9,34 @@ from xingkong.config import (
     Config,
     MAX_KEEP_AWAKE_INTERVAL,
     MIN_KEEP_AWAKE_INTERVAL,
+    VALID_CONNECTION_MODES,
 )
-from xingkong.device import HdcDevice, format_duration_cn
+from xingkong.device import HdcDevice, format_duration_cn, parse_wireless_endpoint
 from xingkong.profiles import DeviceProfile, resolve_profile_arg
 from xingkong.templates import TEMPLATE_GROUPS, template_group_counts
 
 
+def _make_hdc_device(cfg: Config) -> HdcDevice:
+    return HdcDevice(
+        cfg.hdc_path,
+        cfg.effective_prefer_device(),
+        connection_mode=cfg.connection_mode,
+        wireless_host=cfg.wireless_host,
+        wireless_port=cfg.wireless_port,
+    )
+
+
 def _run_check_hdc(cfg: Config) -> int:
-    dev = HdcDevice(cfg.hdc_path, cfg.device)
-    res = dev.check_connection(cfg.device)
+    dev = _make_hdc_device(cfg)
+    auto_connect = cfg.connection_mode in ("wireless", "auto") and bool(cfg.wireless_endpoint())
+    prefer = cfg.effective_prefer_device()
+    res = dev.check_connection(
+        prefer,
+        connection_mode=cfg.connection_mode,
+        wireless_host=cfg.wireless_host,
+        wireless_port=cfg.wireless_port,
+        auto_connect=auto_connect,
+    )
     print(f"HDC 状态：{res.message} ({res.status.value})")
     print(f"设备 ID：{res.serial or '无'}")
     print(f"连接方式：{res.mode or '未知'}")
@@ -44,8 +63,16 @@ def _run_check_hdc(cfg: Config) -> int:
 
 def _run_doctor(cfg: Config, profile_arg: str = "") -> int:
     """运行环境、HDC、分辨率、设备档案、模板池与休眠策略一站式诊断（零 cv2 依赖）。"""
-    dev = HdcDevice(cfg.hdc_path, cfg.device)
-    res = dev.check_connection(cfg.device)
+    dev = _make_hdc_device(cfg)
+    auto_connect = cfg.connection_mode in ("wireless", "auto") and bool(cfg.wireless_endpoint())
+    prefer = cfg.effective_prefer_device()
+    res = dev.check_connection(
+        prefer,
+        connection_mode=cfg.connection_mode,
+        wireless_host=cfg.wireless_host,
+        wireless_port=cfg.wireless_port,
+        auto_connect=auto_connect,
+    )
     print("=== 鸿蒙星空自动化诊断 (--doctor) ===")
     print(f"HDC 状态：{res.message} ({res.status.value})")
     print(f"设备 ID：{res.serial or '无'}")
@@ -53,7 +80,7 @@ def _run_doctor(cfg: Config, profile_arg: str = "") -> int:
     if res.detail:
         print(f"状态详情：{res.detail}")
 
-    effective_serial = res.serial if res.ok and res.serial else cfg.device
+    effective_serial = res.serial if res.ok and res.serial else (cfg.wireless_endpoint() or cfg.device)
     pid, prof_path, _is_explicit = resolve_profile_arg(profile_arg or cfg.profile_id, serial=effective_serial)
     prof_exists = prof_path.is_file()
     profile = DeviceProfile.load(profile_path=prof_path)
@@ -114,6 +141,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--profile", default="", help="指定设备档案 ID（12 位哈希）或档案 JSON 文件路径")
     ap.add_argument("--device", default="", help="HDC 设备序列号（留空自动选择）")
+    ap.add_argument(
+        "--connection-mode",
+        choices=list(VALID_CONNECTION_MODES),
+        default="",
+        help="HDC 连接方式：auto（优先 USB，无 USB 时使用无线）/ usb（仅 USB）/ wireless（无线调试 TCP/IP）",
+    )
+    ap.add_argument(
+        "--wireless",
+        default="",
+        metavar="HOST:PORT",
+        help="无线调试目标地址（格式 HOST:PORT，如 192.168.x.x:5555）；指定后自动启用无线调试连接",
+    )
     ap.add_argument("--crop", default="", help="要循环种植的作物名称，例如 黄色向日葵 / 彩色向日葵 / 白色初心蕊")
     ap.add_argument("--list-crops", action="store_true", help="列出内置作物及成熟时间")
     ap.add_argument("--maturity", type=int, default=None, help="作物成熟时间（秒）")
@@ -144,6 +183,15 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(
             f"--keep-awake-interval 必须在 {MIN_KEEP_AWAKE_INTERVAL}~{MAX_KEEP_AWAKE_INTERVAL} 秒之间"
         )
+    wireless_host = ""
+    wireless_port = 0
+    if args.wireless:
+        if args.connection_mode == "usb":
+            ap.error("--wireless 与 --connection-mode usb 不能同时指定")
+        try:
+            wireless_host, wireless_port = parse_wireless_endpoint(args.wireless)
+        except ValueError as exc:
+            ap.error(f"--wireless 参数无效：{exc}")
 
     from xingkong import crops
 
@@ -156,6 +204,13 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config.load()
     if args.device:
         cfg.device = args.device
+    if args.wireless:
+        cfg.wireless_host = wireless_host
+        cfg.wireless_port = wireless_port
+        cfg.connection_mode = args.connection_mode or "wireless"
+    elif args.connection_mode:
+        cfg.connection_mode = args.connection_mode
+    cfg.normalize()
     profile_path: Path | None = None
     if args.profile:
         pid, resolved_path, is_explicit = resolve_profile_arg(args.profile, serial=cfg.device)

@@ -1,23 +1,37 @@
 """HDC 设备与截图/点击封装。"""
 from __future__ import annotations
 
+import ipaddress
 import math
 import re
 import shutil
 import subprocess
+import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .config import (
+    DEFAULT_CONNECTION_MODE,
     DEFAULT_KEEP_AWAKE_INTERVAL,
     DEFAULT_SCREEN,
     MAX_KEEP_AWAKE_INTERVAL,
+    MAX_WIRELESS_PORT,
     MIN_KEEP_AWAKE_INTERVAL,
+    MIN_WIRELESS_PORT,
     SHOTS_DIR,
     STAR_BUNDLE,
+    coerce_connection_mode,
+    coerce_wireless_port,
+    is_valid_wireless_host,
+    parse_wireless_port_strict,
 )
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 NEVER_SLEEP_RECOMMENDED_INTERVAL = 300
 NEVER_SLEEP_THRESHOLD_SECONDS = 86400  # >= 24 小时视为常亮/永不休眠
@@ -109,6 +123,70 @@ class ScreenSizeInfo:
     source: str = ""
     raw_value: str = ""
     message: str = ""
+
+
+@dataclass
+class WirelessActionResult:
+    ok: bool
+    endpoint: str = ""
+    message: str = ""
+    detail: str = ""
+
+
+def mask_serial(serial: str | None) -> str:
+    """对 USB 序列号或无线调试 `ip:port` / `host:port` 做脱敏，避免日志或档案泄露明文。"""
+    raw = "" if serial is None else str(serial).strip()
+    if not raw:
+        return "未知"
+    host_part = raw
+    port_suffix = ""
+    if ":" in raw:
+        maybe_host, maybe_port = raw.rsplit(":", 1)
+        if maybe_port.isascii() and maybe_port.isdigit():
+            host_part = maybe_host
+            port_suffix = f":{maybe_port}"
+    # IPv4 掩码隐藏中间两段（例如 192.168.x.y:5555 -> 192.***.***.y:5555）
+    try:
+        ipaddress.IPv4Address(host_part)
+        octets = host_part.split(".")
+        return f"{octets[0]}.***.***.{octets[3]}{port_suffix}"
+    except ValueError:
+        pass
+    if port_suffix:
+        if len(host_part) <= 6:
+            return f"***{port_suffix}"
+        return f"{host_part[:3]}***{host_part[-3:]}{port_suffix}"
+    if len(raw) <= 6:
+        return "***"
+    return f"{raw[:3]}***{raw[-3:]}"
+
+
+def validate_wireless_endpoint(host: object, port: object) -> tuple[str, int]:
+    """严格校验无线调试主机与端口，防止命令注入、前导 `-` 参数注入及越界端口。"""
+    if not isinstance(host, str) or not host:
+        raise ValueError("请输入无线调试 IP 地址或主机名")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        raise ValueError("无线调试主机地址不能包含空格或控制字符")
+    if host.startswith("-"):
+        raise ValueError("无线调试主机地址不能以 '-' 开头")
+    if not is_valid_wireless_host(host):
+        raise ValueError("无线调试主机地址格式无效，仅允许合法 IPv4 地址或主机名")
+    parsed_port = parse_wireless_port_strict(port)
+    if parsed_port is None:
+        raise ValueError(f"无线调试端口无效，必须是 {MIN_WIRELESS_PORT}~{MAX_WIRELESS_PORT} 之间的整数")
+    return host, parsed_port
+
+
+def parse_wireless_endpoint(spec: object) -> tuple[str, int]:
+    """严格解析 `HOST:PORT` 字符串，返回 `(host, port)`；非法时抛出 ValueError。"""
+    if not isinstance(spec, str) or not spec:
+        raise ValueError("无线调试地址不能为空，格式应为 HOST:PORT（如 192.168.x.x:5555）")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in spec):
+        raise ValueError("无线调试地址不能包含空格或控制字符")
+    if spec.count(":") != 1:
+        raise ValueError("无线调试地址格式无效，应为 HOST:PORT（如 192.168.x.x:5555）")
+    host, port_str = spec.split(":", 1)
+    return validate_wireless_endpoint(host, port_str)
 
 
 def _valid_screen_dims(w: int, h: int) -> bool:
@@ -374,11 +452,40 @@ def parse_screen_off_timeout(output: str, source: str = "") -> SleepTimeoutInfo:
 
 
 class HdcDevice:
-    def __init__(self, hdc_path: str | Path, target: str = "", timeout: float = 15.0):
+    def __init__(
+        self,
+        hdc_path: str | Path,
+        target: str = "",
+        timeout: float = 15.0,
+        *,
+        connection_mode: str = DEFAULT_CONNECTION_MODE,
+        wireless_host: str = "",
+        wireless_port: int = 0,
+    ):
         self.hdc = "" if hdc_path is None else str(hdc_path).strip()
         self.target = "" if target is None else str(target).strip()
         self.timeout = timeout
+        self.connection_mode = coerce_connection_mode(connection_mode, DEFAULT_CONNECTION_MODE)
+        raw_host = "" if wireless_host is None else str(wireless_host)
+        self.wireless_host = raw_host if is_valid_wireless_host(raw_host) else ""
+        self.wireless_port = coerce_wireless_port(wireless_port, default=0)
         self.last_shot_path: Path | None = None
+
+    def _resolve_connection_opts(
+        self,
+        connection_mode: str | None = None,
+        wireless_host: str | None = None,
+        wireless_port: int | None = None,
+    ) -> tuple[str, str, int, str]:
+        mode = coerce_connection_mode(
+            self.connection_mode if connection_mode is None else connection_mode,
+            DEFAULT_CONNECTION_MODE,
+        )
+        raw_host = self.wireless_host if wireless_host is None else ("" if wireless_host is None else str(wireless_host))
+        host = raw_host if is_valid_wireless_host(raw_host) else ""
+        port = coerce_wireless_port(self.wireless_port if wireless_port is None else wireless_port, default=0)
+        endpoint = f"{host}:{port}" if host and MIN_WIRELESS_PORT <= port <= MAX_WIRELESS_PORT else ""
+        return mode, host, port, endpoint
 
     # ---------- 进程与设备 ----------
     def _base(self) -> list[str]:
@@ -425,6 +532,127 @@ class HdcDevice:
             raise HdcError(msg or f"HDC 命令失败（退出码 {rc}）")
         return out
 
+    def connect_wireless(self, host: str, port: int, timeout: float = 10.0) -> WirelessActionResult:
+        """通过 `hdc tconn host:port` 建立无线调试连接（同时校验 rc 与 `[Fail]`/`Connect OK` 输出）。"""
+        try:
+            clean_host, clean_port = validate_wireless_endpoint(host, port)
+        except ValueError as exc:
+            return WirelessActionResult(ok=False, endpoint="", message=str(exc), detail=str(exc))
+
+        endpoint = f"{clean_host}:{clean_port}"
+        try:
+            self.ensure_hdc()
+        except HdcError as exc:
+            return WirelessActionResult(
+                ok=False,
+                endpoint=endpoint,
+                message="HDC 执行异常：找不到 hdc.exe",
+                detail=str(exc),
+            )
+
+        try:
+            rc, out, err = self._exec([self.hdc, "tconn", endpoint], timeout=timeout)
+        except HdcError as exc:
+            return WirelessActionResult(
+                ok=False,
+                endpoint=endpoint,
+                message="无线连接超时或 HDC 执行异常",
+                detail=str(exc),
+            )
+
+        out_str = out if isinstance(out, str) else out.decode("utf-8", errors="replace")
+        err_str = err if isinstance(err, str) else err.decode("utf-8", errors="replace")
+        combined = "\n".join(p.strip() for p in (err_str, out_str) if p.strip()).strip()
+        low = combined.lower()
+
+        if rc != 0 or "[fail]" in low:
+            if "createconnect" in low:
+                msg = "无线连接失败：地址格式不被 HDC 接受"
+            else:
+                msg = "无线连接失败：目标不可达或手机未开启无线调试"
+            return WirelessActionResult(
+                ok=False,
+                endpoint=endpoint,
+                message=msg,
+                detail=combined or f"退出码 {rc}",
+            )
+
+        if "connect ok" in low:
+            return WirelessActionResult(
+                ok=True,
+                endpoint=endpoint,
+                message=f"无线调试已连接（{mask_serial(endpoint)}）",
+                detail=combined,
+            )
+        if "target is connected" in low or "repeat operation" in low:
+            return WirelessActionResult(
+                ok=True,
+                endpoint=endpoint,
+                message=f"无线调试已处于连接状态（{mask_serial(endpoint)}）",
+                detail=combined,
+            )
+
+        return WirelessActionResult(
+            ok=False,
+            endpoint=endpoint,
+            message="无线连接未确认成功，请检查手机无线调试状态与网络",
+            detail=combined or f"退出码 {rc}",
+        )
+
+    def disconnect_wireless(self, host: str, port: int, timeout: float = 8.0) -> WirelessActionResult:
+        """通过 `hdc tconn host:port -remove` 断开无线调试连接，不影响既有 USB 连接。"""
+        try:
+            clean_host, clean_port = validate_wireless_endpoint(host, port)
+        except ValueError as exc:
+            return WirelessActionResult(ok=False, endpoint="", message=str(exc), detail=str(exc))
+
+        endpoint = f"{clean_host}:{clean_port}"
+        try:
+            self.ensure_hdc()
+        except HdcError as exc:
+            return WirelessActionResult(
+                ok=False,
+                endpoint=endpoint,
+                message="HDC 执行异常：找不到 hdc.exe",
+                detail=str(exc),
+            )
+
+        try:
+            rc, out, err = self._exec([self.hdc, "tconn", endpoint, "-remove"], timeout=timeout)
+        except HdcError as exc:
+            return WirelessActionResult(
+                ok=False,
+                endpoint=endpoint,
+                message="断开无线调试超时或 HDC 执行异常",
+                detail=str(exc),
+            )
+
+        out_str = out if isinstance(out, str) else out.decode("utf-8", errors="replace")
+        err_str = err if isinstance(err, str) else err.decode("utf-8", errors="replace")
+        combined = "\n".join(p.strip() for p in (err_str, out_str) if p.strip()).strip()
+        low = combined.lower()
+
+        if rc != 0 or "[fail]" in low:
+            if "no target" in low:
+                msg = f"无线设备未连接或已断开（{mask_serial(endpoint)}）"
+            else:
+                msg = "断开无线调试失败"
+            return WirelessActionResult(
+                ok=False,
+                endpoint=endpoint,
+                message=msg,
+                detail=combined or f"退出码 {rc}",
+            )
+
+        if self.target == endpoint:
+            self.target = ""
+        return WirelessActionResult(
+            ok=True,
+            endpoint=endpoint,
+            message=f"已断开无线调试（{mask_serial(endpoint)}）",
+            detail=combined or "tconn -remove 完成",
+        )
+
     def list_targets(self) -> list[dict]:
         """返回 [{serial, mode, state}]。"""
         try:
@@ -433,8 +661,69 @@ class HdcDevice:
             return []
         return parse_targets_output(out)
 
-    def check_connection(self, prefer: str = "", timeout: float = 4.0) -> HdcCheckResult:
-        """结构化检测 HDC 连接状态（区分 正常连接 / 未检测到设备 / 离线或未授权 / HDC 执行异常）。"""
+    def _list_targets_checked(self, timeout: float = 4.0) -> tuple[list[dict] | None, str, str, HdcCheckResult | None]:
+        """执行 `hdc list targets -v` 并校验错误与空列表；异常时返回 HdcCheckResult。"""
+        try:
+            rc, out, err = self._exec([self.hdc, "list", "targets", "-v"], timeout=timeout)
+        except HdcError as exc:
+            return (
+                None,
+                "",
+                "",
+                HdcCheckResult(
+                    status=HdcStatus.HDC_ERROR,
+                    ok=False,
+                    message="HDC 执行异常：检测超时或无法运行",
+                    detail=str(exc),
+                ),
+            )
+
+        out_str = out if isinstance(out, str) else out.decode("utf-8", errors="replace")
+        err_str = err if isinstance(err, str) else err.decode("utf-8", errors="replace")
+        combined = "\n".join(p.strip() for p in (err_str, out_str) if p.strip()).strip()
+        if rc != 0 or "[fail]" in combined.lower():
+            return (
+                None,
+                out_str,
+                combined,
+                HdcCheckResult(
+                    status=HdcStatus.HDC_ERROR,
+                    ok=False,
+                    message="HDC 执行异常：服务无响应或命令失败",
+                    detail=combined or f"退出码 {rc}",
+                ),
+            )
+
+        rows = parse_targets_output(out_str)
+        if not rows:
+            non_empty = [ln.strip() for ln in out_str.splitlines() if ln.strip()]
+            is_empty_output = not non_empty or all(ln.lower() == "[empty]" for ln in non_empty)
+            if not is_empty_output:
+                return (
+                    None,
+                    out_str,
+                    combined,
+                    HdcCheckResult(
+                        status=HdcStatus.HDC_ERROR,
+                        ok=False,
+                        message="HDC 执行异常：无法解析设备列表输出",
+                        detail=combined,
+                        targets=[],
+                    ),
+                )
+        return rows, out_str, combined, None
+
+    def check_connection(
+        self,
+        prefer: str = "",
+        timeout: float = 4.0,
+        *,
+        connection_mode: str | None = None,
+        wireless_host: str | None = None,
+        wireless_port: int | None = None,
+        auto_connect: bool = False,
+    ) -> HdcCheckResult:
+        """结构化检测 HDC 连接状态（支持 auto / usb / wireless 三模式，区分正常/无设备/离线未授权/HDC 异常）。"""
         try:
             self.ensure_hdc()
         except HdcError as exc:
@@ -445,100 +734,271 @@ class HdcDevice:
                 detail=str(exc),
             )
 
-        try:
-            rc, out, err = self._exec([self.hdc, "list", "targets", "-v"], timeout=timeout)
-        except HdcError as exc:
-            return HdcCheckResult(
+        mode_opt, w_host, w_port, wireless_ep = self._resolve_connection_opts(
+            connection_mode=connection_mode,
+            wireless_host=wireless_host,
+            wireless_port=wireless_port,
+        )
+        rows, out_str, _combined, err_res = self._list_targets_checked(timeout=timeout)
+        if err_res is not None or rows is None:
+            return err_res or HdcCheckResult(
                 status=HdcStatus.HDC_ERROR,
                 ok=False,
-                message="HDC 执行异常：检测超时或无法运行",
-                detail=str(exc),
+                message="HDC 执行异常",
             )
 
-        out_str = out if isinstance(out, str) else out.decode("utf-8", errors="replace")
-        err_str = err if isinstance(err, str) else err.decode("utf-8", errors="replace")
-        combined = "\n".join(p.strip() for p in (err_str, out_str) if p.strip()).strip()
-        if rc != 0 or "[fail]" in combined.lower():
-            return HdcCheckResult(
-                status=HdcStatus.HDC_ERROR,
-                ok=False,
-                message="HDC 执行异常：服务无响应或命令失败",
-                detail=combined or f"退出码 {rc}",
-            )
-
-        rows = parse_targets_output(out_str)
         target_prefer = (prefer or self.target).strip()
-
-        if not rows:
-            non_empty = [ln.strip() for ln in out_str.splitlines() if ln.strip()]
-            is_empty_output = not non_empty or all(ln.lower() == "[empty]" for ln in non_empty)
-            if not is_empty_output:
-                return HdcCheckResult(
-                    status=HdcStatus.HDC_ERROR,
-                    ok=False,
-                    serial=target_prefer,
-                    message="HDC 执行异常：无法解析设备列表输出",
-                    detail=combined,
-                    targets=[],
-                )
-            return HdcCheckResult(
-                status=HdcStatus.NO_DEVICE,
-                ok=False,
-                serial=target_prefer,
-                message="未检测到设备：请检查 USB 数据线或无线调试",
-                detail=out_str.strip() or "[Empty]",
-                targets=[],
-            )
-
         candidates: list[dict] = []
-        if target_prefer:
-            matched = [r for r in rows if r["serial"] == target_prefer]
-            if not matched:
-                return HdcCheckResult(
-                    status=HdcStatus.NO_DEVICE,
-                    ok=False,
-                    serial=target_prefer,
-                    message=f"未检测到指定设备：{target_prefer}（当前可见 {len(rows)} 台其他设备）",
-                    detail=f"可见设备：{', '.join(r['serial'] for r in rows)}",
-                    targets=rows,
-                )
-            chosen = matched[0]
-            state_low = chosen["state"].lower()
-            if state_low != "connected":
-                if "unauth" in state_low:
-                    msg = "设备未授权：请解锁手机并在弹窗点击「允许」"
+
+        if mode_opt == "wireless":
+            desired_ep = wireless_ep
+            if not desired_ep and target_prefer:
+                try:
+                    dh, dp = parse_wireless_endpoint(target_prefer)
+                    desired_ep = f"{dh}:{dp}"
+                    w_host, w_port = dh, dp
+                except ValueError:
+                    desired_ep = ""
+
+            tcp_rows = [r for r in rows if r["mode"] == "TCP"]
+            if desired_ep:
+                matched_connected = [
+                    r for r in tcp_rows if r["serial"] == desired_ep and r["state"].lower() == "connected"
+                ]
+                if not matched_connected and auto_connect and w_host and w_port:
+                    conn_res = self.connect_wireless(w_host, w_port, timeout=max(timeout, 8.0))
+                    if not conn_res.ok:
+                        return HdcCheckResult(
+                            status=HdcStatus.NO_DEVICE,
+                            ok=False,
+                            serial=desired_ep,
+                            mode="TCP",
+                            message=conn_res.message,
+                            detail=conn_res.detail,
+                            targets=rows,
+                        )
+                    rows2, _out2, _comb2, err_res2 = self._list_targets_checked(timeout=timeout)
+                    if err_res2 is not None or rows2 is None:
+                        return err_res2 or HdcCheckResult(
+                            status=HdcStatus.HDC_ERROR,
+                            ok=False,
+                            serial=desired_ep,
+                            mode="TCP",
+                            message="HDC 执行异常：无线建连后无法刷新设备列表",
+                        )
+                    rows = rows2
+                    tcp_rows = [r for r in rows if r["mode"] == "TCP"]
+
+                matched = [r for r in tcp_rows if r["serial"] == desired_ep]
+                if not matched:
+                    return HdcCheckResult(
+                        status=HdcStatus.NO_DEVICE,
+                        ok=False,
+                        serial=desired_ep,
+                        mode="TCP",
+                        message=f"未连接到无线设备：{mask_serial(desired_ep)}（请点击「连接无线」或在手机开启无线调试）",
+                        detail=f"当前可见设备：{len(rows)} 台",
+                        targets=rows,
+                    )
+                chosen = matched[0]
+                if chosen["state"].lower() != "connected":
+                    if "unauth" in chosen["state"].lower():
+                        msg = "无线设备未授权：请解锁手机并在弹窗点击「允许」"
+                    else:
+                        msg = f"无线设备离线（{chosen['state']}）：请检查手机无线调试开关并点击「连接无线」"
+                    return HdcCheckResult(
+                        status=HdcStatus.OFFLINE_OR_UNAUTHORIZED,
+                        ok=False,
+                        serial=chosen["serial"],
+                        mode=chosen["mode"],
+                        message=msg,
+                        detail=f"{mask_serial(chosen['serial'])} ({chosen['mode']}, {chosen['state']})",
+                        targets=rows,
+                    )
+                candidates = [chosen]
+            else:
+                connected_tcp = [r for r in tcp_rows if r["state"].lower() == "connected"]
+                if connected_tcp:
+                    candidates = connected_tcp
+                elif tcp_rows:
+                    first = tcp_rows[0]
+                    if "unauth" in first["state"].lower():
+                        msg = "无线设备未授权：请解锁手机并在弹窗点击「允许」"
+                    else:
+                        msg = f"无线设备离线（{first['state']}）：请检查手机无线调试开关并重新连接"
+                    return HdcCheckResult(
+                        status=HdcStatus.OFFLINE_OR_UNAUTHORIZED,
+                        ok=False,
+                        serial=first["serial"],
+                        mode=first["mode"],
+                        message=msg,
+                        detail=f"{mask_serial(first['serial'])} ({first['mode']}, {first['state']})",
+                        targets=rows,
+                    )
                 else:
-                    msg = f"设备离线（{chosen['state']}）：请检查连接并解锁手机"
-                return HdcCheckResult(
-                    status=HdcStatus.OFFLINE_OR_UNAUTHORIZED,
-                    ok=False,
-                    serial=chosen["serial"],
-                    mode=chosen["mode"],
-                    message=msg,
-                    detail=f"{chosen['serial']} ({chosen['mode']}, {chosen['state']})",
-                    targets=rows,
-                )
-            candidates = [chosen]
+                    usb_online = [r for r in rows if r["mode"] == "USB" and r["state"].lower() == "connected"]
+                    if usb_online:
+                        msg = "当前为无线调试模式，未检测到已连接的无线设备（检测到 USB 设备在线，请填写 IP/端口并点击「连接无线」或切换为「USB/自动」）"
+                    else:
+                        msg = "未检测到已连接的无线调试设备：请填写 IP 与端口并点击「连接无线」"
+                    return HdcCheckResult(
+                        status=HdcStatus.NO_DEVICE,
+                        ok=False,
+                        mode="TCP",
+                        message=msg,
+                        detail=out_str.strip() or "[Empty]",
+                        targets=rows,
+                    )
+
+        elif mode_opt == "usb":
+            usb_rows = [r for r in rows if r["mode"] == "USB"]
+            tcp_connected = [r for r in rows if r["mode"] == "TCP" and r["state"].lower() == "connected"]
+            if target_prefer:
+                matched_usb = [r for r in usb_rows if r["serial"] == target_prefer]
+                if not matched_usb:
+                    is_tcp_target = any(r["serial"] == target_prefer and r["mode"] == "TCP" for r in rows)
+                    if is_tcp_target:
+                        msg = "当前为仅 USB 模式，指定目标为无线设备，请切换为「无线调试」或「自动」模式"
+                    else:
+                        msg = f"未检测到指定 USB 设备：{mask_serial(target_prefer)}"
+                    return HdcCheckResult(
+                        status=HdcStatus.NO_DEVICE,
+                        ok=False,
+                        serial=target_prefer,
+                        mode="USB",
+                        message=msg,
+                        detail=f"当前可见 USB 设备：{len(usb_rows)} 台",
+                        targets=rows,
+                    )
+                chosen = matched_usb[0]
+                if chosen["state"].lower() != "connected":
+                    if "unauth" in chosen["state"].lower():
+                        msg = "USB 设备未授权：请解锁手机并在弹窗点击「允许」"
+                    else:
+                        msg = f"USB 设备离线（{chosen['state']}）：请检查数据线并解锁手机"
+                    return HdcCheckResult(
+                        status=HdcStatus.OFFLINE_OR_UNAUTHORIZED,
+                        ok=False,
+                        serial=chosen["serial"],
+                        mode=chosen["mode"],
+                        message=msg,
+                        detail=f"{mask_serial(chosen['serial'])} ({chosen['mode']}, {chosen['state']})",
+                        targets=rows,
+                    )
+                candidates = [chosen]
+            else:
+                if not usb_rows:
+                    if tcp_connected:
+                        msg = "当前为仅 USB 模式，未检测到 USB 设备（检测到已连接的无线设备，可切换为「无线调试」或「自动」模式）"
+                    else:
+                        msg = "未检测到 USB 设备：请检查 USB 数据线连接"
+                    return HdcCheckResult(
+                        status=HdcStatus.NO_DEVICE,
+                        ok=False,
+                        mode="USB",
+                        message=msg,
+                        detail=out_str.strip() or "[Empty]",
+                        targets=rows,
+                    )
+                connected_usb = [r for r in usb_rows if r["state"].lower() == "connected"]
+                if not connected_usb:
+                    unauth = [r for r in usb_rows if "unauth" in r["state"].lower()]
+                    first = unauth[0] if unauth else usb_rows[0]
+                    if unauth:
+                        msg = "USB 设备未授权：请解锁手机并在弹窗点击「允许」"
+                    else:
+                        msg = f"USB 设备离线（{first['state']}）：请检查数据线并解锁手机"
+                    return HdcCheckResult(
+                        status=HdcStatus.OFFLINE_OR_UNAUTHORIZED,
+                        ok=False,
+                        serial=first["serial"],
+                        mode=first["mode"],
+                        message=msg,
+                        detail=f"{mask_serial(first['serial'])} ({first['mode']}, {first['state']})",
+                        targets=rows,
+                    )
+                candidates = connected_usb
+
         else:
-            connected = [r for r in rows if r["state"].lower() == "connected"]
-            if not connected:
-                unauth = [r for r in rows if "unauth" in r["state"].lower()]
-                first = unauth[0] if unauth else rows[0]
-                if unauth:
-                    msg = "设备未授权：请解锁手机并在弹窗点击「允许」"
-                else:
-                    msg = f"设备离线（{first['state']}）：请检查连接并解锁手机"
-                return HdcCheckResult(
-                    status=HdcStatus.OFFLINE_OR_UNAUTHORIZED,
-                    ok=False,
-                    serial=first["serial"],
-                    mode=first["mode"],
-                    message=msg,
-                    detail=f"{first['serial']} ({first['mode']}, {first['state']})",
-                    targets=rows,
+            # auto 模式：优先 USB Connected，无可用 USB 时自动使用已连接的 TCP 无线设备
+            if not rows:
+                if auto_connect and wireless_ep and w_host and w_port:
+                    conn_res = self.connect_wireless(w_host, w_port, timeout=max(timeout, 8.0))
+                    if conn_res.ok:
+                        rows2, out2, _comb2, err_res2 = self._list_targets_checked(timeout=timeout)
+                        if err_res2 is None and rows2 is not None:
+                            rows, out_str = rows2, out2
+                if not rows:
+                    return HdcCheckResult(
+                        status=HdcStatus.NO_DEVICE,
+                        ok=False,
+                        serial=target_prefer,
+                        message="未检测到设备：请检查 USB 数据线或无线调试",
+                        detail=out_str.strip() or "[Empty]",
+                        targets=[],
+                    )
+
+            if target_prefer:
+                matched = [r for r in rows if r["serial"] == target_prefer]
+                if not matched:
+                    shown_prefer = mask_serial(target_prefer) if ":" in target_prefer else target_prefer
+                    return HdcCheckResult(
+                        status=HdcStatus.NO_DEVICE,
+                        ok=False,
+                        serial=target_prefer,
+                        message=f"未检测到指定设备：{shown_prefer}（当前可见 {len(rows)} 台其他设备）",
+                        detail=f"可见设备：{', '.join(mask_serial(r['serial']) for r in rows)}",
+                        targets=rows,
+                    )
+                chosen = matched[0]
+                state_low = chosen["state"].lower()
+                if state_low != "connected":
+                    if "unauth" in state_low:
+                        msg = "设备未授权：请解锁手机并在弹窗点击「允许」"
+                    else:
+                        msg = f"设备离线（{chosen['state']}）：请检查连接并解锁手机"
+                    return HdcCheckResult(
+                        status=HdcStatus.OFFLINE_OR_UNAUTHORIZED,
+                        ok=False,
+                        serial=chosen["serial"],
+                        mode=chosen["mode"],
+                        message=msg,
+                        detail=f"{mask_serial(chosen['serial'])} ({chosen['mode']}, {chosen['state']})",
+                        targets=rows,
+                    )
+                candidates = [chosen]
+            else:
+                connected = [r for r in rows if r["state"].lower() == "connected"]
+                if not connected and auto_connect and wireless_ep and w_host and w_port:
+                    conn_res = self.connect_wireless(w_host, w_port, timeout=max(timeout, 8.0))
+                    if conn_res.ok:
+                        rows2, _out2, _comb2, err_res2 = self._list_targets_checked(timeout=timeout)
+                        if err_res2 is None and rows2 is not None:
+                            rows = rows2
+                            connected = [r for r in rows if r["state"].lower() == "connected"]
+                if not connected:
+                    unauth = [r for r in rows if "unauth" in r["state"].lower()]
+                    first = unauth[0] if unauth else rows[0]
+                    if unauth:
+                        msg = "设备未授权：请解锁手机并在弹窗点击「允许」"
+                    else:
+                        msg = f"设备离线（{first['state']}）：请检查连接并解锁手机"
+                    return HdcCheckResult(
+                        status=HdcStatus.OFFLINE_OR_UNAUTHORIZED,
+                        ok=False,
+                        serial=first["serial"],
+                        mode=first["mode"],
+                        message=msg,
+                        detail=f"{mask_serial(first['serial'])} ({first['mode']}, {first['state']})",
+                        targets=rows,
+                    )
+                connected.sort(
+                    key=lambda r: (
+                        0 if r["mode"] == "USB" else 1,
+                        0 if wireless_ep and r["serial"] == wireless_ep else 1,
+                    )
                 )
-            connected.sort(key=lambda r: 0 if r["mode"] == "USB" else 1)
-            candidates = connected
+                candidates = connected
 
         # 轻量 shell 通讯验证（多台 Connected 且未指定设备时，首台失败可顺延尝试下一台）
         failures: list[HdcCheckResult] = []
@@ -577,15 +1037,15 @@ class HdcDevice:
                     if idx > 0:
                         detail = (
                             f"共检测到 {len(rows)} 台设备（{len(candidates)} 台在线），"
-                            f"前 {idx} 台探活失败，已自动顺延选用 {serial}（{mode}）且通讯正常"
+                            f"前 {idx} 台探活失败，已自动顺延选用 {mask_serial(serial)}（{mode}）且通讯正常"
                         )
                     else:
                         detail = (
                             f"共检测到 {len(rows)} 台设备（{len(candidates)} 台在线），"
-                            f"已优先选用 {serial}（{mode}）且通讯正常"
+                            f"已优先选用 {mask_serial(serial)}（{mode}）且通讯正常"
                         )
                 else:
-                    detail = f"设备 {serial} 通讯正常"
+                    detail = f"设备 {mask_serial(serial)} 通讯正常"
                 return HdcCheckResult(
                     status=HdcStatus.CONNECTED,
                     ok=True,
@@ -768,27 +1228,48 @@ class HdcDevice:
             message=f"读取屏幕分辨率失败{reason}，已回退档案/默认值 {fb[0]}×{fb[1]}",
         )
 
-    def connect(self, prefer: str = "") -> str:
-        """选择一个 Connected 的 USB/TCP 目标。"""
-        rows = self.list_targets()
-        connected = [r for r in rows if r["state"].lower() == "connected"]
-        if prefer:
-            for r in connected:
-                if r["serial"] == prefer:
-                    self.target = prefer
-                    return prefer
-            if any(r["serial"] == prefer for r in rows):
-                raise HdcError(f"设备 {prefer} 未授权或离线，请解锁手机并确认 USB 调试授权。")
-            raise HdcError(f"未找到指定设备：{prefer}")
-        if not connected:
-            unauthorized = [r for r in rows if r["state"].lower() == "unauthorized"]
-            if unauthorized:
-                raise HdcError("手机未授权 HDC 调试：请解锁手机，在弹窗点击“允许”。")
-            raise HdcError("未检测到已连接的手机：请用 USB 连接或先开启 HDC 无线调试。")
-        # 优先 USB
-        connected.sort(key=lambda r: 0 if r["mode"].upper() == "USB" else 1)
-        self.target = connected[0]["serial"]
+    def pick_device(
+        self,
+        prefer: str = "",
+        *,
+        connection_mode: str | None = None,
+        wireless_host: str | None = None,
+        wireless_port: int | None = None,
+        auto_connect: bool = False,
+        timeout: float = 5.0,
+    ) -> str:
+        """按连接模式（auto / usb / wireless）选择可用设备并设置 `self.target`；失败抛出 HdcError。"""
+        res = self.check_connection(
+            prefer=prefer,
+            timeout=timeout,
+            connection_mode=connection_mode,
+            wireless_host=wireless_host,
+            wireless_port=wireless_port,
+            auto_connect=auto_connect,
+        )
+        if not res.ok or not res.serial:
+            detail = f"（{res.detail}）" if res.detail and res.detail not in res.message else ""
+            raise HdcError(f"{res.message}{detail}")
+        self.target = res.serial
         return self.target
+
+    def connect(
+        self,
+        prefer: str = "",
+        *,
+        connection_mode: str | None = None,
+        wireless_host: str | None = None,
+        wireless_port: int | None = None,
+        auto_connect: bool = True,
+    ) -> str:
+        """选择一个可用的 USB/TCP 目标（wireless/auto 配置了无线地址时允许自动 `tconn` 建连）。"""
+        return self.pick_device(
+            prefer=prefer,
+            connection_mode=connection_mode,
+            wireless_host=wireless_host,
+            wireless_port=wireless_port,
+            auto_connect=auto_connect,
+        )
 
     # ---------- 输入 ----------
     def click(self, x: int, y: int) -> None:
@@ -830,16 +1311,22 @@ class HdcDevice:
         SHOTS_DIR.mkdir(parents=True, exist_ok=True)
         remote = f"/data/local/tmp/xk_{name}.jpeg"
         local = SHOTS_DIR / f"{name}_{int(time.time() * 1000) % 100000}.jpeg"
-        self._run(["shell", "snapshot_display", "-f", remote], timeout=12)
-        self._run(["file", "recv", remote, str(local)], timeout=15)
-        if not local.exists() or local.stat().st_size < 1000:
-            raise HdcError("截图失败：未收到图片文件。")
-        self.last_shot_path = local
-        # 清理设备端临时文件
         try:
-            self._run(["shell", "rm", "-f", remote], timeout=5)
-        except HdcError:
-            pass
+            snap_out = self._run(["shell", "snapshot_display", "-f", remote], timeout=12)
+            if isinstance(snap_out, str) and "[fail]" in snap_out.lower():
+                raise HdcError(f"截图失败：{snap_out.strip()}")
+            recv_out = self._run(["file", "recv", remote, str(local)], timeout=15)
+            if isinstance(recv_out, str) and "[fail]" in recv_out.lower():
+                raise HdcError(f"接收截图失败：{recv_out.strip()}")
+            if not local.exists() or local.stat().st_size < 1000:
+                raise HdcError("截图失败：未收到图片文件。")
+            self.last_shot_path = local
+        finally:
+            # 清理设备端临时文件
+            try:
+                self._run(["shell", "rm", "-f", remote], timeout=5)
+            except HdcError:
+                pass
         # 只保留最近 120 张截图，避免占满磁盘
         try:
             shots = sorted(SHOTS_DIR.glob("*.jpeg"), key=lambda p: p.stat().st_mtime)
@@ -848,6 +1335,50 @@ class HdcDevice:
         except OSError:
             pass
         return local
+
+    def capture_snapshot_image(
+        self,
+        prefer: str = "",
+        *,
+        connection_mode: str | None = None,
+        wireless_host: str | None = None,
+        wireless_port: int | None = None,
+        auto_connect: bool = False,
+        timeout: float = 15.0,
+    ) -> tuple["Image.Image", str]:
+        """抓取手机最新一帧画面并读入内存（PIL.Image），不向 `shots/` 落盘，始终清理远端与本地临时文件。"""
+        from PIL import Image
+
+        serial = self.pick_device(
+            prefer=prefer,
+            connection_mode=connection_mode,
+            wireless_host=wireless_host,
+            wireless_port=wireless_port,
+            auto_connect=auto_connect,
+            timeout=min(timeout, 5.0),
+        )
+        remote = f"/data/local/tmp/xk_live_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.jpeg"
+        with tempfile.TemporaryDirectory(prefix="xk_live_") as tmpdir:
+            local = Path(tmpdir) / "live.jpeg"
+            try:
+                snap_out = self._run(["shell", "snapshot_display", "-f", remote], timeout=min(timeout, 12.0))
+                if isinstance(snap_out, str) and "[fail]" in snap_out.lower():
+                    raise HdcError(f"截图失败：{snap_out.strip()}")
+                recv_out = self._run(["file", "recv", remote, str(local)], timeout=timeout)
+                if isinstance(recv_out, str) and "[fail]" in recv_out.lower():
+                    raise HdcError(f"接收截图失败：{recv_out.strip()}")
+                if not local.is_file() or local.stat().st_size < 1000:
+                    raise HdcError("获取画面失败：未收到有效图片文件。")
+                with Image.open(local) as pil_im:
+                    copied = pil_im.convert("RGB").copy()
+                return copied, serial
+            except OSError as exc:
+                raise HdcError(f"解析截图文件失败：{exc}") from exc
+            finally:
+                try:
+                    self._run(["shell", "rm", "-f", remote], timeout=5)
+                except HdcError:
+                    pass
 
     def ensure_hdc(self) -> None:
         hdc_str = (self.hdc or "").strip()

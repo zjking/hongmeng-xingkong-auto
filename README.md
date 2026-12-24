@@ -4,7 +4,7 @@
 
 **HDC 直连 · 跨分辨率自适应 · 解压即用 · 轻快稳定的 HarmonyOS 鸿蒙星空全自动收种与好友巡游助手**
 
-[![Release](https://img.shields.io/badge/Release-v0.4.0-2ea44f?style=flat-square&logo=github)](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.4.0)
+[![Release](https://img.shields.io/badge/Release-v0.5.0-2ea44f?style=flat-square&logo=github)](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.5.0)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/zjking/hongmeng-xingkong-auto/releases)
 [![HarmonyOS](https://img.shields.io/badge/HarmonyOS-HDC%20直连-000000?style=flat-square)](https://github.com/zjking/hongmeng-xingkong-auto)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
@@ -43,8 +43,10 @@
   自动识别成熟作物 → 收获 → 播种 → 等待成熟 → 循环往复。内置 10 种常见预设作物（黄色/彩色向日葵、白色/粉色初心蕊已自带种子图标），其他或自定义作物在界面点一次 **「采集种子图标」** 即可识别播种；非向日葵作物采用**与外观无关的点地块探测**判断成熟/空地/生长中，通用稳健。
 - **🌙 智能防休眠 / 防锁屏保活**  
   HarmonyOS 7 下通过 `hidumper` 只读探测系统 `ScreenOffTime` 休眠时间并自动换算推荐安全保活间隔（读取失败回退 `45s`，换算范围 `3s~300s`）；**仅在确认处于干净花园且等待成熟阶段**轻点天空安全点 `(1000, 700)`，严防弹层误触。
-- **🔌 HDC 连接状态实时监测**  
-  精准识别 **4 态**（`connected` / `no_device` / `offline_or_unauthorized` / `hdc_error`），结合轻量 `shell echo xk_ok` 探活与多设备 USB 优先顺延。GUI 顶部状态卡后台异步检测（空闲期 `5s` 轮询，运行期自动降频至 `20s`）。
+- **🔌 HDC 无线调试（TCP/IP）+ 三模实时监测**  
+  支持 **自动 / USB / 无线（TCP/IP）** 三种连接模式；精准识别 **4 态**（`connected` / `no_device` / `offline_or_unauthorized` / `hdc_error`），结合轻量 `shell echo xk_ok` 探活与多设备 USB 优先顺延。GUI 顶部状态卡后台异步检测（空闲期 `5s` 轮询，运行期自动降频至 `20s`），界面底部提供公众号悬停二维码浮层。
+- **🖼️ 一键【获取最新画面】异步刷新**  
+  手机实时画面区新增 **「获取最新画面」** 按钮，后台异步抓帧刷新预览（不阻塞界面、不污染日志与常规循环状态）。
 - **🤝 好友花园单采与自动巡游**  
   支持采集当前所在好友花园的全部可采花，也支持自动进入好友列表依次巡游切换卡片采集（默认上限 23 位），完成后自动点 **「回家」** 返回本家花园。
 - **🛡️ v0.4.0 跨分辨率 / 抗缩放 / 换皮三重兜底**
@@ -58,13 +60,13 @@
 
 ### 方式一：Windows 免安装包（推荐）
 
-前往 **[GitHub Releases](https://github.com/zjking/hongmeng-xingkong-auto/releases)** 下载最新 `XingkongAuto-v0.4.0-Windows-x64.zip`：
+前往 **[GitHub Releases](https://github.com/zjking/hongmeng-xingkong-auto/releases)** 下载最新 `XingkongAuto-v0.5.0-Windows-x64.zip`：
 
 1. **完整解压**压缩包到任意有写入权限的文件夹（切勿只复制 exe 或在压缩包内直接运行）。
 2. **手机开启 USB 调试（3 步）**：
    - 手机 `设置 → 系统和更新 → 开发人员选项 → 打开 USB 调试`；
    - 用 USB 数据线连接电脑并保持解锁亮屏；
-   - 首次连接在手机弹窗中点击 **「允许 / 始终允许」**。
+   - 首次连接在手机弹窗中点击 **「允许 / 始终允许」**；如需无线调试，可在界面选择 **「无线调试（TCP/IP）」** 并填入手机显示的 `HOST:PORT` 连接（无需长期插线）。
 3. **启动使用**：双击 **`鸿蒙星空自动化助手.exe`**，确认顶部 HDC 状态为 **「● 已连接」**，选择循环作物与成熟时间，点击 **「▶ 开始自动循环」**。
 
 > 首次运行会在程序同级目录自动生成本地数据：`data/config.json`、`data/profiles/`、`logs/`、`shots/`（均已被 `.gitignore` 忽略）。
@@ -108,6 +110,8 @@ start_gui.bat
 | `--tour-friends N` | 依次巡游最多 `N` 位好友并自动采集，完成后回家 | `python cli.py --tour-friends 23` |
 | `--maturity` / `--interval` / `--click-ms` | 手动覆盖成熟秒数 / 轮询秒数 / 连点间隔毫秒 | `python cli.py --loop --maturity 180 --interval 10` |
 | `--unlocked` / `--device` | 覆盖已解锁地块数 / 指定 HDC 设备序列号 | `python cli.py --once --unlocked 20` |
+| `--connection-mode` | HDC 连接方式：`auto`（自动，优先 USB）/ `usb`（仅 USB）/ `wireless`（无线 TCP/IP） | `python cli.py --doctor --connection-mode auto` |
+| `--wireless HOST:PORT` | 指定无线调试目标地址（格式 `HOST:PORT`），自动启用无线调试连接 | `python cli.py --check-hdc --wireless HOST:PORT` |
 
 ```bat
 :: 推荐首次上手先做一次全链路诊断
@@ -142,7 +146,7 @@ hongmeng-xingkong-auto/
 ├─ run_loop.bat                    # 双击启动 CLI 循环
 ├─ requirements.txt                # Python 依赖清单
 ├─ xingkong/                       # 核心自动化模块
-│  ├─ __init__.py                  # 版本号（当前 0.4.0）
+│  ├─ __init__.py                  # 版本号（当前 0.5.0）
 │  ├─ config.py                    # 路径、默认参数、配置读写与迁移
 │  ├─ device.py                    # HDC 连接 4 态检测、截图、触控、休眠探测与分辨率预检
 │  ├─ vision.py                    # 多尺度/三级降级模板匹配、页面状态、成熟花、好友标记
@@ -153,6 +157,7 @@ hongmeng-xingkong-auto/
 │  ├─ recovery.py                  # [v0.4.0] L0–L4 失败自愈状态机
 │  └─ engine.py                    # 自动化主循环、收获、播种、保活、好友巡游
 ├─ assets/templates/               # 固定 UI、多皮肤好友按钮与作物种子模板池
+├─ assets/wechat_qrcode.jpg        # GUI 底部公众号悬停二维码图片
 ├─ bin/hdc.exe                     # 随包 OpenHarmony HDC 工具
 ├─ data/grid.json                  # 通用基准地块信息（已解锁地块数=20）
 ├─ scripts/build_release.py        # 构建 Windows 免安装 zip 并可选上传 Release
@@ -199,6 +204,8 @@ hongmeng-xingkong-auto/
 
 ## 📋 版本更新摘要
 
+- **[v0.5.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.5.0)**（2026-12-25）  
+  新增手机实时画面 **「获取最新画面」** 一键异步刷新、**HDC 无线调试（TCP/IP）** 自动/USB/无线三模连接及 CLI `--connection-mode` / `--wireless` 参数、连接状态竞争保护与序列号/地址脱敏、GUI 底部公众号悬停二维码浮层。
 - **[v0.4.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.4.0)**（2026-12-24）  
   新增 `metrics.py`、`profiles.py`、`templates.py`、`recovery.py`：跨分辨率相对坐标与脱敏设备档案、多模板池与 `Color → Gray → Edge` 三级抗缩放/换皮降级、`L0–L4` 失败自愈状态机、GUI 一键校准向导与采图补模板、CLI `--doctor` / `--profile` 及日志序列号脱敏。
 - **[v0.3.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.3.0)**（2026-12-24）  
@@ -220,7 +227,7 @@ python scripts/build_release.py
 python scripts/build_release.py --upload
 ```
 
-版本号位于 `xingkong/__init__.py`。推送 `v*` 标签（如 `v0.4.0`）时，GitHub Actions 会自动在 Windows 环境构建免安装 zip 并创建/更新对应 Release。
+版本号位于 `xingkong/__init__.py`。推送 `v*` 标签（如 `v0.5.0`）时，GitHub Actions 会自动在 Windows 环境构建免安装 zip 并创建/更新对应 Release。
 
 ---
 

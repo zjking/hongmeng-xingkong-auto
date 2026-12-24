@@ -1,8 +1,10 @@
 """配置与路径。"""
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
+import re
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -16,8 +18,35 @@ BIN_DIR = BASE_DIR / "bin"
 DATA_DIR = BASE_DIR / "data"
 SHOTS_DIR = BASE_DIR / "shots"
 LOGS_DIR = BASE_DIR / "logs"
-TEMPLATES_DIR = BASE_DIR / "assets" / "templates"
+ASSETS_DIR = BASE_DIR / "assets"
+TEMPLATES_DIR = ASSETS_DIR / "templates"
+WECHAT_QRCODE_PATH = ASSETS_DIR / "wechat_qrcode.jpg"
 CONFIG_PATH = DATA_DIR / "config.json"
+
+
+def resolve_asset_path(*parts: str) -> Path:
+    """解析静态资源路径，兼容源码运行、目录版打包（exe 同级 assets/）与 PyInstaller _MEIPASS。"""
+    candidate = ASSETS_DIR.joinpath(*parts)
+    if candidate.exists():
+        return candidate
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "assets"
+            bundled_candidate = bundled.joinpath(*parts)
+            if bundled_candidate.exists():
+                return bundled_candidate
+    return candidate
+
+
+# HDC 连接模式与无线调试端口边界
+VALID_CONNECTION_MODES: tuple[str, ...] = ("auto", "usb", "wireless")
+DEFAULT_CONNECTION_MODE = "auto"
+MIN_WIRELESS_PORT = 1
+MAX_WIRELESS_PORT = 65535
+
+_HOST_CHAR_WHITELIST_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 # 配置结构版本
 SCHEMA_VERSION = 2
@@ -142,10 +171,85 @@ def _coerce_bool(value: object, default: bool) -> bool:
     return default
 
 
+def coerce_connection_mode(value: object, default: str = DEFAULT_CONNECTION_MODE) -> str:
+    """规范化 HDC 连接方式（auto / usb / wireless），非法值回退默认值。"""
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in VALID_CONNECTION_MODES:
+            return low
+    return default
+
+
+def is_valid_wireless_host(host: object) -> bool:
+    """严格白名单校验无线调试主机名或 IPv4，拒绝空格、控制字符、shell 元字符与前导 '-'。"""
+    if not isinstance(host, str):
+        return False
+    if not host or len(host) > 253 or host != host.strip():
+        return False
+    if host.startswith("-") or host.startswith(".") or host.endswith(".") or ".." in host:
+        return False
+    if not _HOST_CHAR_WHITELIST_RE.match(host):
+        return False
+    labels = host.split(".")
+    if all(lbl.isdigit() for lbl in labels):
+        try:
+            ipaddress.IPv4Address(host)
+            return True
+        except ValueError:
+            return False
+    if len(labels) > 1 and labels[-1].isdigit():
+        return False
+    return all(_HOST_LABEL_RE.match(lbl) is not None for lbl in labels)
+
+
+def parse_wireless_port_strict(port: object) -> int | None:
+    """严格解析 1~65535 无线调试端口，拒绝 bool/None/NaN/Inf/非整数/含空白/越界。"""
+    if isinstance(port, bool) or port is None:
+        return None
+    if isinstance(port, int):
+        return port if MIN_WIRELESS_PORT <= port <= MAX_WIRELESS_PORT else None
+    if isinstance(port, float):
+        if not math.isfinite(port) or not port.is_integer():
+            return None
+        val = int(port)
+        return val if MIN_WIRELESS_PORT <= val <= MAX_WIRELESS_PORT else None
+    if isinstance(port, str):
+        if not port or not port.isascii() or not port.isdigit():
+            return None
+        val = int(port)
+        return val if MIN_WIRELESS_PORT <= val <= MAX_WIRELESS_PORT else None
+    return None
+
+
+def coerce_wireless_port(value: object, default: int = 0) -> int:
+    """配置层无线端口校验：合法返回 1~65535，未配置或非法返回 default (0)。"""
+    parsed = parse_wireless_port_strict(value)
+    return parsed if parsed is not None else default
+
+
+def filter_prefer_device(device: object, connection_mode: object, wireless_endpoint: str = "") -> str:
+    """按当前连接模式过滤冲突的 prefer 设备标识，避免 USB/无线切换时旧配置互相卡死。"""
+    raw = "" if device is None else str(device).strip()
+    if not raw:
+        return ""
+    mode = coerce_connection_mode(connection_mode, DEFAULT_CONNECTION_MODE)
+    is_tcp = ":" in raw
+    if mode == "usb":
+        return "" if is_tcp else raw
+    if mode == "wireless":
+        if wireless_endpoint:
+            return ""
+        return raw if is_tcp else ""
+    return raw
+
+
 @dataclass
 class Config:
     schema_version: int = SCHEMA_VERSION
     device: str = ""                 # 留空自动检测
+    connection_mode: str = DEFAULT_CONNECTION_MODE  # auto / usb / wireless
+    wireless_host: str = ""          # 无线调试 IP 或主机名（默认留空）
+    wireless_port: int = 0           # 无线调试端口（0 表示未配置，有效范围 1~65535）
     profile_id: str = ""             # 留空按设备哈希自动匹配
     hdc_path: str = str(BIN_DIR / "hdc.exe")
     crop_name: str = "黄色向日葵"
@@ -187,6 +291,10 @@ class Config:
     def normalize(self) -> None:
         self.schema_version = SCHEMA_VERSION
         self.device = "" if self.device is None else str(self.device).strip()
+        self.connection_mode = coerce_connection_mode(self.connection_mode, DEFAULT_CONNECTION_MODE)
+        raw_host = "" if self.wireless_host is None else str(self.wireless_host)
+        self.wireless_host = raw_host if is_valid_wireless_host(raw_host) else ""
+        self.wireless_port = coerce_wireless_port(self.wireless_port, default=0)
         self.profile_id = "" if self.profile_id is None else str(self.profile_id).strip()
         hdc_str = "" if self.hdc_path is None else str(self.hdc_path).strip()
         self.hdc_path = hdc_str or str(BIN_DIR / "hdc.exe")
@@ -228,6 +336,17 @@ class Config:
         self.friend_card_step = _coerce_int(self.friend_card_step, 293, 1)
         grid_str = "" if self.grid_path is None else str(self.grid_path).strip()
         self.grid_path = grid_str or str(DATA_DIR / "grid.json")
+
+    def wireless_endpoint(self) -> str:
+        """返回合法的 `host:port` 无线调试地址，未完整配置或端口非法时返回空串。"""
+        port = parse_wireless_port_strict(self.wireless_port)
+        if is_valid_wireless_host(self.wireless_host) and port is not None:
+            return f"{self.wireless_host}:{port}"
+        return ""
+
+    def effective_prefer_device(self) -> str:
+        """返回与当前 connection_mode 兼容的 prefer 设备标识（自动过滤跨模式冲突值）。"""
+        return filter_prefer_device(self.device, self.connection_mode, self.wireless_endpoint())
 
     def copy(self) -> "Config":
         """返回当前配置的独立副本，避免跨线程共享修改。"""

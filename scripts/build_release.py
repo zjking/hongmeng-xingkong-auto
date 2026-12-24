@@ -93,8 +93,10 @@ def build() -> Path:
     # exe 与 _internal
     shutil.copy2(py_dist / f"{APP_NAME}.exe", target / RELEASE_EXE_NAME)
     shutil.copytree(py_dist / "_internal", target / "_internal")
-    # 外部资源：与 exe 同级，便于查看/替换模板
+    # 外部资源：与 exe 同级，便于查看/替换模板与公众号二维码
     shutil.copytree(ROOT / "assets", target / "assets")
+    if not (target / "assets" / "wechat_qrcode.jpg").is_file():
+        raise SystemExit(f"发布包缺少公众号二维码资源：{target / 'assets' / 'wechat_qrcode.jpg'}")
     shutil.copytree(ROOT / "bin", target / "bin")
     (target / "data").mkdir(exist_ok=True)
     shutil.copy2(ROOT / "data" / "grid.json", target / "data" / "grid.json")

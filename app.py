@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QPoint, QRect, QObject, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -41,8 +42,19 @@ from xingkong.config import (
     MIN_KEEP_AWAKE_INTERVAL,
     SHOTS_DIR,
     TEMPLATES_DIR,
+    resolve_asset_path,
 )
-from xingkong.device import HdcCheckResult, HdcDevice, HdcStatus, ScreenSizeInfo, SleepTimeoutInfo
+from xingkong.device import (
+    HdcCheckResult,
+    HdcDevice,
+    HdcStatus,
+    ScreenSizeInfo,
+    SleepTimeoutInfo,
+    WirelessActionResult,
+    mask_serial,
+    parse_wireless_endpoint,
+    validate_wireless_endpoint,
+)
 from xingkong.engine import AutomationEngine
 from xingkong.metrics import ScreenMetrics
 from xingkong.profiles import DeviceProfile, PROFILES_DIR, device_profile_id
@@ -67,7 +79,13 @@ QPushButton#primary:hover { background: #187560; }
 QPushButton#danger { background: #d9534f; color: white; border: none; }
 QPushButton#danger:hover { background: #bf413d; }
 QPushButton:disabled { color: #9aa8b2; background: #ecf0f3; }
-QSpinBox { padding: 5px; border: 1px solid #cdd9e1; border-radius: 6px; background: white; min-width: 90px; }
+QPushButton#compact { padding: 4px 12px; font-size: 12px; border-radius: 6px; }
+QSpinBox, QLineEdit, QComboBox { padding: 5px 8px; border: 1px solid #cdd9e1; border-radius: 6px; background: white; }
+QSpinBox { min-width: 90px; }
+QLineEdit:disabled, QComboBox:disabled { background: #ecf0f3; color: #7d8b96; }
+QFrame#footerBar { background: #edf4f8; border: 1px solid #dbe6ee; border-radius: 10px; }
+QLabel#wechatLink { color: #1f8a70; font-weight: 700; text-decoration: underline; }
+QLabel#wechatLink:hover { color: #156d58; }
 QPlainTextEdit { background: #0f1c24; color: #d5e4ec; border-radius: 8px; border: none; padding: 8px; font-family: Consolas, "Microsoft YaHei UI"; font-size: 12px; }
 QCheckBox { spacing: 6px; }
 """
@@ -126,12 +144,21 @@ class _CaptureSignals(QObject):
 
 
 def _capture_pil_from_device(cfg: Config) -> tuple[Image.Image, str]:
-    dev = HdcDevice(cfg.hdc_path, cfg.device)
-    dev.ensure_hdc()
-    serial = dev.connect(cfg.device)
-    shot_path = dev.screenshot("wizard")
-    with Image.open(shot_path) as im:
-        return im.convert("RGB"), serial
+    prefer = cfg.effective_prefer_device()
+    dev = HdcDevice(
+        cfg.hdc_path,
+        prefer,
+        connection_mode=cfg.connection_mode,
+        wireless_host=cfg.wireless_host,
+        wireless_port=cfg.wireless_port,
+    )
+    return dev.capture_snapshot_image(
+        prefer=prefer,
+        connection_mode=cfg.connection_mode,
+        wireless_host=cfg.wireless_host,
+        wireless_port=cfg.wireless_port,
+        auto_connect=False,
+    )
 
 
 def _unpack_capture_result(raw) -> tuple[Image.Image, str]:
@@ -717,6 +744,175 @@ class TemplateCaptureDialog(QDialog):
         self.accept()
 
 
+class HoverClickableLabel(QLabel):
+    """支持鼠标悬停与左键点击信号的交互标签。"""
+
+    hovered_in = Signal()
+    hovered_out = Signal()
+    clicked = Signal()
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.hovered_in.emit()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.hovered_out.emit()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+class WeChatQrPopup(QFrame):
+    """公众号二维码非抢焦点浮层卡片（支持悬停防闪烁、点击固定与缺图安全降级）。"""
+
+    hovered_in = Signal()
+    hovered_out = Signal()
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        qr_path: Path | None = None,
+        qr_size: int = 180,
+    ) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setObjectName("wechatQrPopup")
+        self.setStyleSheet(
+            "QFrame#wechatQrPopup { background: #ffffff; border: 1px solid #cfdce5; border-radius: 12px; }"
+        )
+        self.qr_path: Path = Path(qr_path) if qr_path is not None else resolve_asset_path("wechat_qrcode.jpg")
+        self.qr_size: int = max(120, int(qr_size))
+        self.has_valid_qr: bool = False
+        self._pinned: bool = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setSpacing(6)
+
+        self.lbl_qr = QLabel()
+        self.lbl_qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_qr.setFixedSize(self.qr_size, self.qr_size)
+        layout.addWidget(self.lbl_qr, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.lbl_caption = QLabel("微信扫码关注 · 回复【鸿蒙星空】")
+        self.lbl_caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_caption.setStyleSheet("color: #215a73; font-size: 12px; font-weight: 600;")
+        layout.addWidget(self.lbl_caption)
+
+        self.lbl_pin_hint = QLabel("已固定 · 再次点击「我要去买」关闭")
+        self.lbl_pin_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_pin_hint.setStyleSheet("color: #5f7483; font-size: 11px;")
+        self.lbl_pin_hint.setVisible(False)
+        layout.addWidget(self.lbl_pin_hint)
+
+        self.load_qrcode(self.qr_path)
+
+    def load_qrcode(self, path: Path | None = None) -> bool:
+        target = Path(path) if path is not None else self.qr_path
+        self.qr_path = target
+        pix = QPixmap()
+        if target.is_file():
+            try:
+                pix.load(str(target))
+            except Exception:
+                pix = QPixmap()
+        if not pix.isNull() and pix.width() > 0 and pix.height() > 0:
+            self.has_valid_qr = True
+            self.lbl_qr.setStyleSheet("background: #ffffff; border: none;")
+            self.lbl_qr.setText("")
+            self.lbl_qr.setPixmap(
+                pix.scaled(
+                    self.qr_size,
+                    self.qr_size,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            self.adjustSize()
+            return True
+
+        self.has_valid_qr = False
+        self.lbl_qr.setPixmap(QPixmap())
+        self.lbl_qr.setWordWrap(True)
+        self.lbl_qr.setStyleSheet(
+            "background: #f4f7f9; border: 1px dashed #b8c8d4; border-radius: 8px; "
+            "color: #52606d; font-size: 12px; padding: 10px;"
+        )
+        self.lbl_qr.setText("二维码图片暂不可用\n请在微信搜索关注\n公众号「我要去买」")
+        self.adjustSize()
+        return False
+
+    def set_pinned(self, pinned: bool) -> None:
+        self._pinned = bool(pinned)
+        self.lbl_pin_hint.setVisible(self._pinned)
+        self.adjustSize()
+
+    def calculate_position_above(
+        self,
+        anchor: QWidget,
+        avail_rect: QRect | None = None,
+        gap: int = 8,
+    ) -> QPoint:
+        self.adjustSize()
+        hint = self.sizeHint()
+        pw = max(self.width(), hint.width())
+        ph = max(self.height(), hint.height())
+        anchor_global = anchor.mapToGlobal(QPoint(0, 0))
+        aw = anchor.width()
+        ah = anchor.height()
+
+        x = anchor_global.x() + (aw - pw) // 2
+        y = anchor_global.y() - ph - gap
+
+        avail = avail_rect
+        if avail is None:
+            screen = QApplication.screenAt(anchor_global) or anchor.screen() or QApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+        if avail is not None and avail.isValid():
+            margin = 6
+            min_x = avail.left() + margin
+            max_x = max(min_x, avail.right() - pw - margin)
+            x = max(min_x, min(x, max_x))
+
+            min_y = avail.top() + margin
+            max_y = max(min_y, avail.bottom() - ph - margin)
+            if y < min_y:
+                below_y = anchor_global.y() + ah + gap
+                if below_y + ph <= avail.bottom() - margin:
+                    y = below_y
+                else:
+                    y = min_y
+            y = max(min_y, min(y, max_y))
+        return QPoint(int(x), int(y))
+
+    def show_above(self, anchor: QWidget, avail_rect: QRect | None = None) -> QPoint:
+        pos = self.calculate_position_above(anchor, avail_rect=avail_rect)
+        self.move(pos)
+        self.show()
+        return pos
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.hovered_in.emit()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.hovered_out.emit()
+        super().leaveEvent(event)
+
+
 class Signals(QObject):
     log = Signal(str)
     status = Signal(str)
@@ -724,9 +920,13 @@ class Signals(QObject):
 
 
 class ProbeSignals(QObject):
-    hdc_checked = Signal(object)
+    hdc_checked = Signal(object, int, bool)
     sleep_probed = Signal(object, bool, bool)
     screen_probed = Signal(object, str)
+    snapshot_captured = Signal(object, str)
+    snapshot_failed = Signal(str)
+    wireless_connected = Signal(object, object, object, object, str, int)
+    wireless_disconnected = Signal(object, object, int)
 
 
 HDC_CHECK_IDLE_MS = 5000
@@ -784,7 +984,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"鸿蒙星空自动化助手 v{__version__}")
-        self.resize(1000, 820)
+        self.resize(1020, 860)
         self._has_saved_keep_awake_interval = self._config_has_key("keep_awake_interval")
         self.cfg = Config.load()
         self.current_profile_id: str = self.cfg.profile_id or device_profile_id(self.cfg.device)
@@ -793,16 +993,37 @@ class MainWindow(QMainWindow):
         self._session_start_ts: float = time.time()
         self.engine: AutomationEngine | None = None
         self.worker: Worker | None = None
+        self._running: bool = False
         self._closing = False
+        self._loading_ui = False
         self._probe_lock = threading.Lock()
         self._hdc_checking = False
         self._sleep_probing = False
+        self._snapshot_fetching = False
+        self._wireless_busy = False
+        self._hdc_probe_gen: int = 0
+        self._last_hdc_status: HdcStatus | None = None
+        self._last_connected_serial: str = ""
+        self._last_preview_ts: float = 0.0
+        self._last_preview_pixmap: QPixmap | None = None
         self._user_edited_keep_awake = False
         self._programmatic_keep_awake_update = False
+        self._qr_pinned: bool = False
+        self._qr_hide_timer = QTimer(self)
+        self._qr_hide_timer.setSingleShot(True)
+        self._qr_hide_timer.setInterval(200)
+        self._qr_hide_timer.timeout.connect(self._on_qr_hide_timeout)
+        self._wechat_qr_popup = WeChatQrPopup(self)
+        self._wechat_qr_popup.hovered_in.connect(self._on_wechat_hover_in)
+        self._wechat_qr_popup.hovered_out.connect(self._on_wechat_hover_out)
         self._probe_signals = ProbeSignals(self)
         self._probe_signals.hdc_checked.connect(self._on_hdc_checked)
         self._probe_signals.sleep_probed.connect(self._on_sleep_probed)
         self._probe_signals.screen_probed.connect(self._on_screen_probed)
+        self._probe_signals.snapshot_captured.connect(self._on_snapshot_captured)
+        self._probe_signals.snapshot_failed.connect(self._on_snapshot_failed)
+        self._probe_signals.wireless_connected.connect(self._on_wireless_connected)
+        self._probe_signals.wireless_disconnected.connect(self._on_wireless_disconnected)
         self._build_ui()
         self._load_config_into_ui()
         self._load_recent_log()
@@ -860,11 +1081,21 @@ class MainWindow(QMainWindow):
         # HDC 连接与自适应校准工具栏
         hdc_card = QFrame()
         hdc_card.setObjectName("card")
-        hdc_row = QHBoxLayout(hdc_card)
-        hdc_row.setContentsMargins(14, 9, 14, 9)
+        hdc_card_layout = QVBoxLayout(hdc_card)
+        hdc_card_layout.setContentsMargins(14, 9, 14, 9)
+        hdc_card_layout.setSpacing(8)
+
+        hdc_row = QHBoxLayout()
+        hdc_row.setContentsMargins(0, 0, 0, 0)
         hdc_row.setSpacing(10)
         hdc_caption = QLabel("HDC 连接")
         hdc_caption.setStyleSheet("font-weight: 600; color: #215a73;")
+        self.combo_conn_mode = QComboBox()
+        self.combo_conn_mode.addItem("自动", "auto")
+        self.combo_conn_mode.addItem("USB", "usb")
+        self.combo_conn_mode.addItem("无线调试", "wireless")
+        self.combo_conn_mode.setFixedWidth(96)
+        self.combo_conn_mode.setToolTip("自动：优先 USB，无 USB 时使用已连接无线设备；USB：仅匹配 USB；无线调试：通过 TCP/IP 连接")
         self.lbl_hdc_badge = QLabel()
         self._apply_hdc_badge(None)
         self.lbl_hdc_detail = QLabel("正在后台检测设备连接状态...")
@@ -877,11 +1108,48 @@ class MainWindow(QMainWindow):
         self.btn_capture_template = QPushButton("采图补模板")
         self.btn_capture_template.setToolTip("一键截屏框选 UI 按钮，扩充多皮肤/异机型模板池")
         hdc_row.addWidget(hdc_caption)
+        hdc_row.addWidget(self.combo_conn_mode)
         hdc_row.addWidget(self.lbl_hdc_badge)
         hdc_row.addWidget(self.lbl_hdc_detail, 1)
         hdc_row.addWidget(self.btn_calibration_wizard)
         hdc_row.addWidget(self.btn_capture_template)
         hdc_row.addWidget(self.btn_check_hdc)
+        hdc_card_layout.addLayout(hdc_row)
+
+        # 无线调试紧凑展开行（仅在「无线调试」模式下展示）
+        self.wireless_bar = QWidget()
+        wireless_row = QHBoxLayout(self.wireless_bar)
+        wireless_row.setContentsMargins(0, 2, 0, 0)
+        wireless_row.setSpacing(8)
+        lbl_whost = QLabel("IP 地址")
+        lbl_whost.setStyleSheet("color: #3e5563; font-size: 12px;")
+        self.edit_wireless_host = QLineEdit()
+        self.edit_wireless_host.setPlaceholderText("192.168.x.x")
+        self.edit_wireless_host.setFixedWidth(165)
+        self.edit_wireless_host.setToolTip("手机「开发者选项 → 无线调试」页面显示的局域网 IP 地址或主机名")
+        lbl_wport = QLabel("端口")
+        lbl_wport.setStyleSheet("color: #3e5563; font-size: 12px;")
+        self.edit_wireless_port = QLineEdit()
+        self.edit_wireless_port.setPlaceholderText("5555")
+        self.edit_wireless_port.setFixedWidth(84)
+        self.edit_wireless_port.setToolTip("无线调试端口号（1~65535）")
+        self.btn_connect_wireless = QPushButton("连接无线")
+        self.btn_connect_wireless.setObjectName("primary")
+        self.btn_connect_wireless.setToolTip("调用 hdc tconn 建立无线调试连接并自动刷新设备信息")
+        self.btn_disconnect_wireless = QPushButton("断开")
+        self.btn_disconnect_wireless.setToolTip("调用 hdc tconn -remove 断开当前无线连接（不影响 USB 连接）")
+        self.lbl_wireless_hint = QLabel("请在手机「开发者选项 → 无线调试」查看 IP 与端口")
+        self.lbl_wireless_hint.setStyleSheet("color: #5f7483; font-size: 11px;")
+        wireless_row.addWidget(lbl_whost)
+        wireless_row.addWidget(self.edit_wireless_host)
+        wireless_row.addWidget(lbl_wport)
+        wireless_row.addWidget(self.edit_wireless_port)
+        wireless_row.addWidget(self.btn_connect_wireless)
+        wireless_row.addWidget(self.btn_disconnect_wireless)
+        wireless_row.addWidget(self.lbl_wireless_hint, 1)
+        self.wireless_bar.setVisible(False)
+        hdc_card_layout.addWidget(self.wireless_bar)
+
         root.addWidget(hdc_card)
 
         body = QHBoxLayout()
@@ -1012,15 +1280,46 @@ class MainWindow(QMainWindow):
         right_card.setObjectName("card")
         right_layout = QVBoxLayout(right_card)
         right_layout.setContentsMargins(10, 10, 10, 10)
+        right_header = QHBoxLayout()
+        right_header.setContentsMargins(0, 0, 0, 0)
         cap = QLabel("手机实时画面")
         cap.setStyleSheet("font-weight: 600; color: #215a73;")
+        self.btn_refresh_snapshot = QPushButton("获取最新画面")
+        self.btn_refresh_snapshot.setObjectName("compact")
+        self.btn_refresh_snapshot.setToolTip("立即从当前已连接手机抓取最新画面并刷新顶部实时分辨率（不落盘到 shots 目录）")
+        right_header.addWidget(cap)
+        right_header.addStretch(1)
+        right_header.addWidget(self.btn_refresh_snapshot)
         self.preview = QLabel("等待截图...")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumWidth(300)
         self.preview.setStyleSheet("background: #eef3f6; border-radius: 8px; color: #7d919e;")
-        right_layout.addWidget(cap)
+        right_layout.addLayout(right_header)
         right_layout.addWidget(self.preview, 1)
         body.addWidget(right_card, 2)
+
+        # 底部全局公众号页脚条
+        self.footer_bar = QFrame()
+        self.footer_bar.setObjectName("footerBar")
+        footer_layout = QHBoxLayout(self.footer_bar)
+        footer_layout.setContentsMargins(14, 6, 14, 6)
+        footer_layout.setSpacing(2)
+        footer_layout.addStretch(1)
+        self.lbl_wechat_prefix = QLabel("关注微信公众号：")
+        self.lbl_wechat_prefix.setStyleSheet("color: #4a5c68; font-size: 12px;")
+        self.lbl_wechat_link = HoverClickableLabel("我要去买")
+        self.lbl_wechat_link.setObjectName("wechatLink")
+        self.lbl_wechat_link.setStyleSheet(
+            "color: #1f8a70; font-size: 12px; font-weight: 700; text-decoration: underline;"
+        )
+        self.lbl_wechat_link.setToolTip("悬停查看公众号二维码，点击可固定/取消固定显示")
+        self.lbl_wechat_suffix = QLabel("，回复【鸿蒙星空】获取最新版本")
+        self.lbl_wechat_suffix.setStyleSheet("color: #4a5c68; font-size: 12px;")
+        footer_layout.addWidget(self.lbl_wechat_prefix)
+        footer_layout.addWidget(self.lbl_wechat_link)
+        footer_layout.addWidget(self.lbl_wechat_suffix)
+        footer_layout.addStretch(1)
+        root.addWidget(self.footer_bar)
 
         self.setCentralWidget(central)
         self.setStyleSheet(STYLE)
@@ -1034,11 +1333,18 @@ class MainWindow(QMainWindow):
         self.btn_read_sleep.clicked.connect(lambda: self._trigger_sleep_probe(apply_recommended=True, manual=True))
         self.btn_calibration_wizard.clicked.connect(self._open_calibration_wizard)
         self.btn_capture_template.clicked.connect(self._open_template_capture)
+        self.btn_refresh_snapshot.clicked.connect(self._trigger_snapshot_refresh)
+        self.combo_conn_mode.currentIndexChanged.connect(self._on_conn_mode_changed)
+        self.btn_connect_wireless.clicked.connect(self._connect_wireless_clicked)
+        self.btn_disconnect_wireless.clicked.connect(self._disconnect_wireless_clicked)
         self.chk_keep_awake.toggled.connect(self._on_keep_awake_toggled)
         self.spin_keep_awake.valueChanged.connect(self._on_keep_awake_value_changed)
         self.combo_crop.activated.connect(self._on_crop_selected)
         self.combo_crop.currentTextChanged.connect(lambda _t: self._update_seed_status())
         self.btn_seed_calibrate.clicked.connect(self._calibrate_seed_icon)
+        self.lbl_wechat_link.hovered_in.connect(self._on_wechat_hover_in)
+        self.lbl_wechat_link.hovered_out.connect(self._on_wechat_hover_out)
+        self.lbl_wechat_link.clicked.connect(self._on_wechat_clicked)
 
     def _update_profile_and_resolution_chips(
         self,
@@ -1057,24 +1363,138 @@ class MainWindow(QMainWindow):
                 self.lbl_resolution_chip.setToolTip(f"当前实时分辨率：{w}×{h}（来源：{source}）")
 
     def _load_config_into_ui(self) -> None:
-        crop = self.cfg.crop_name or "黄色向日葵"
-        if self.combo_crop.findText(crop) < 0:
-            self.combo_crop.addItem(crop)
-        self.combo_crop.setCurrentText(crop)
-        self.spin_maturity.setValue(int(self.cfg.maturity_seconds))
-        self.spin_interval.setValue(int(self.cfg.check_interval))
-        self.spin_click.setValue(int(self.cfg.click_interval_ms))
-        self.chk_launch.setChecked(bool(self.cfg.auto_launch))
-        self.chk_keep_awake.setChecked(bool(self.cfg.keep_awake_enabled))
-        self._set_keep_awake_spin_programmatically(int(self.cfg.keep_awake_interval))
-        self.spin_keep_awake.setEnabled(bool(self.cfg.keep_awake_enabled))
-        self.spin_unlocked.setValue(self._read_unlocked())
-        self.spin_friend_limit.setValue(int(getattr(self.cfg, "friend_tour_limit", 23)))
-        self._update_profile_and_resolution_chips(
-            profile_id=self.cfg.profile_id or device_profile_id(self.cfg.device),
-            screen_size=self.cfg.screen_size,
-        )
-        self._update_seed_status()
+        self._loading_ui = True
+        try:
+            crop = self.cfg.crop_name or "黄色向日葵"
+            if self.combo_crop.findText(crop) < 0:
+                self.combo_crop.addItem(crop)
+            self.combo_crop.setCurrentText(crop)
+            mode_idx = self.combo_conn_mode.findData(self.cfg.connection_mode)
+            self.combo_conn_mode.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
+            self.edit_wireless_host.setText(self.cfg.wireless_host or "")
+            self.edit_wireless_port.setText(str(self.cfg.wireless_port) if self.cfg.wireless_port > 0 else "")
+            self.wireless_bar.setVisible(self.cfg.connection_mode == "wireless")
+            self.spin_maturity.setValue(int(self.cfg.maturity_seconds))
+            self.spin_interval.setValue(int(self.cfg.check_interval))
+            self.spin_click.setValue(int(self.cfg.click_interval_ms))
+            self.chk_launch.setChecked(bool(self.cfg.auto_launch))
+            self.chk_keep_awake.setChecked(bool(self.cfg.keep_awake_enabled))
+            self._set_keep_awake_spin_programmatically(int(self.cfg.keep_awake_interval))
+            self.spin_keep_awake.setEnabled(bool(self.cfg.keep_awake_enabled))
+            self.spin_unlocked.setValue(self._read_unlocked())
+            self.spin_friend_limit.setValue(int(getattr(self.cfg, "friend_tour_limit", 23)))
+            self._update_profile_and_resolution_chips(
+                profile_id=self.cfg.profile_id or device_profile_id(self.cfg.device),
+                screen_size=self.cfg.screen_size,
+            )
+            self._update_seed_status()
+        finally:
+            self._loading_ui = False
+
+    def _current_connection_mode(self) -> str:
+        data = self.combo_conn_mode.currentData()
+        return str(data) if data in ("auto", "usb", "wireless") else "auto"
+
+    def _bump_hdc_probe_gen_locked(self) -> int:
+        """在持有 `_probe_lock` 时递增 HDC 状态探测代次，用于丢弃过期并发回调结果。"""
+        self._hdc_probe_gen += 1
+        return self._hdc_probe_gen
+
+    def _sync_connection_cfg_from_ui(self) -> Config:
+        """将当前界面中的连接方式与无线输入同步到内存配置副本，并按模式过滤冲突的 prefer 设备。"""
+        snap = self.cfg.copy()
+        mode = self._current_connection_mode()
+        snap.connection_mode = mode
+        host_txt = self.edit_wireless_host.text().strip()
+        port_txt = self.edit_wireless_port.text().strip()
+        if host_txt:
+            snap.wireless_host = host_txt
+        else:
+            snap.wireless_host = ""
+        if port_txt:
+            snap.wireless_port = port_txt  # type: ignore[assignment]
+        else:
+            snap.wireless_port = 0
+        snap.normalize()
+        snap.device = snap.effective_prefer_device()
+        self.cfg.connection_mode = snap.connection_mode
+        self.cfg.wireless_host = snap.wireless_host
+        self.cfg.wireless_port = snap.wireless_port
+        return snap
+
+    def _on_conn_mode_changed(self, _index: int) -> None:
+        mode = self._current_connection_mode()
+        self.wireless_bar.setVisible(mode == "wireless")
+        if self._loading_ui or self._closing:
+            return
+        with self._probe_lock:
+            self._bump_hdc_probe_gen_locked()
+        self._sync_connection_cfg_from_ui()
+        if not self._running:
+            self._trigger_hdc_check(manual=False)
+
+    # ---------- 底部公众号二维码浮层 ----------
+    def _show_wechat_qr_popup(self) -> None:
+        if self._closing or self.isMinimized():
+            return
+        self._wechat_qr_popup.set_pinned(self._qr_pinned)
+        self._wechat_qr_popup.show_above(self.lbl_wechat_link)
+
+    def _reposition_pinned_qr_popup(self) -> None:
+        """主窗口移动或缩放时，跟随重定位固定态二维码浮层并保持屏幕防溢出。"""
+        if self._closing or not self._qr_pinned:
+            return
+        if self.isMinimized() or not self.isVisible():
+            self._wechat_qr_popup.hide()
+            return
+        if self._wechat_qr_popup.isVisible():
+            self._wechat_qr_popup.show_above(self.lbl_wechat_link)
+
+    def moveEvent(self, event) -> None:  # noqa: N802
+        super().moveEvent(event)
+        self._reposition_pinned_qr_popup()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._reposition_pinned_qr_popup()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            if self.isMinimized():
+                self._qr_hide_timer.stop()
+                self._wechat_qr_popup.hide()
+            elif self._qr_pinned and not self._closing:
+                self._show_wechat_qr_popup()
+
+    def _on_wechat_hover_in(self) -> None:
+        if self._closing:
+            return
+        self._qr_hide_timer.stop()
+        self._show_wechat_qr_popup()
+
+    def _on_wechat_hover_out(self) -> None:
+        if self._closing or self._qr_pinned:
+            return
+        self._qr_hide_timer.start()
+
+    def _on_qr_hide_timeout(self) -> None:
+        if self._closing or self._qr_pinned:
+            return
+        if self.lbl_wechat_link.underMouse() or self._wechat_qr_popup.underMouse():
+            return
+        self._wechat_qr_popup.hide()
+
+    def _on_wechat_clicked(self) -> None:
+        if self._closing:
+            return
+        self._qr_hide_timer.stop()
+        self._qr_pinned = not self._qr_pinned
+        self._wechat_qr_popup.set_pinned(self._qr_pinned)
+        if self._qr_pinned:
+            self._show_wechat_qr_popup()
+        else:
+            self._wechat_qr_popup.hide()
 
     def _on_keep_awake_toggled(self, checked: bool) -> None:
         self.spin_keep_awake.setEnabled(bool(checked))
@@ -1104,9 +1524,14 @@ class MainWindow(QMainWindow):
                 return
             self._hdc_checking = True
             self._sleep_probing = True
-        cfg_snap = self.cfg.copy()
+            probe_gen = self._bump_hdc_probe_gen_locked()
+        cfg_snap = self._sync_connection_cfg_from_ui()
         hdc_path = cfg_snap.hdc_path
         device = cfg_snap.device
+        conn_mode = cfg_snap.connection_mode
+        w_host = cfg_snap.wireless_host
+        w_port = cfg_snap.wireless_port
+        prefer = cfg_snap.effective_prefer_device()
         fallback_size = cfg_snap.screen_size
         apply_recommended = not self._has_saved_keep_awake_interval
 
@@ -1115,9 +1540,22 @@ class MainWindow(QMainWindow):
             screen_info: ScreenSizeInfo | None = None
             probed_pid = cfg_snap.profile_id or device_profile_id(device)
             try:
-                dev = HdcDevice(hdc_path, device)
+                dev = HdcDevice(
+                    hdc_path,
+                    prefer,
+                    connection_mode=conn_mode,
+                    wireless_host=w_host,
+                    wireless_port=w_port,
+                )
                 try:
-                    conn = dev.check_connection(device, timeout=4.0)
+                    conn = dev.check_connection(
+                        prefer,
+                        timeout=4.0,
+                        connection_mode=conn_mode,
+                        wireless_host=w_host,
+                        wireless_port=w_port,
+                        auto_connect=False,
+                    )
                 except Exception as exc:
                     conn = HdcCheckResult(
                         status=HdcStatus.HDC_ERROR,
@@ -1127,9 +1565,10 @@ class MainWindow(QMainWindow):
                     )
                 if conn.ok and conn.serial:
                     probed_pid = cfg_snap.profile_id or device_profile_id(conn.serial)
+                # 初始首探本身已完整负责分辨率与休眠探测，传 trigger_recovery_refresh=False 杜绝重复元数据探测
                 if not self._closing:
                     try:
-                        self._probe_signals.hdc_checked.emit(conn)
+                        self._probe_signals.hdc_checked.emit(conn, probe_gen, False)
                     except RuntimeError:
                         return
                 try:
@@ -1155,7 +1594,9 @@ class MainWindow(QMainWindow):
                         source="fallback",
                         message=f"分辨率探测异常：{type(exc).__name__}: {exc}",
                     )
-                if screen_info is not None and not self._closing:
+                with self._probe_lock:
+                    still_current = probe_gen == self._hdc_probe_gen
+                if screen_info is not None and still_current and not self._closing:
                     try:
                         self._probe_signals.screen_probed.emit(screen_info, probed_pid)
                     except RuntimeError:
@@ -1179,15 +1620,17 @@ class MainWindow(QMainWindow):
                         recommended_interval=DEFAULT_KEEP_AWAKE_INTERVAL,
                         message=f"读取手机休眠时间异常（{type(exc).__name__}: {exc}），已回退默认 {DEFAULT_KEEP_AWAKE_INTERVAL} 秒",
                     )
+                with self._probe_lock:
+                    still_current = probe_gen == self._hdc_probe_gen
+                if sleep_info is not None and still_current and not self._closing:
+                    try:
+                        self._probe_signals.sleep_probed.emit(sleep_info, apply_recommended, False)
+                    except RuntimeError:
+                        pass
             finally:
                 with self._probe_lock:
                     self._hdc_checking = False
                     self._sleep_probing = False
-            if sleep_info is not None and not self._closing:
-                try:
-                    self._probe_signals.sleep_probed.emit(sleep_info, apply_recommended, False)
-                except RuntimeError:
-                    pass
 
         threading.Thread(target=_job, daemon=True, name="startup-hdc-probe").start()
 
@@ -1198,23 +1641,42 @@ class MainWindow(QMainWindow):
 
     def _trigger_hdc_check(self, manual: bool = False) -> None:
         with self._probe_lock:
-            if self._closing or self._hdc_checking:
+            if self._closing or self._hdc_checking or self._wireless_busy:
                 return
             self._hdc_checking = True
+            probe_gen = self._bump_hdc_probe_gen_locked()
         if manual:
             self.btn_check_hdc.setEnabled(False)
             self.btn_check_hdc.setText("检测中...")
-        cfg_snap = self.cfg.copy()
+        cfg_snap = self._sync_connection_cfg_from_ui()
         hdc_path = cfg_snap.hdc_path
         device = cfg_snap.device
+        conn_mode = cfg_snap.connection_mode
+        w_host = cfg_snap.wireless_host
+        w_port = cfg_snap.wireless_port
+        prefer = cfg_snap.effective_prefer_device()
         fallback_size = cfg_snap.screen_size
 
         def _job() -> None:
             screen_info: ScreenSizeInfo | None = None
             probed_pid = cfg_snap.profile_id or device_profile_id(device)
             try:
-                dev = HdcDevice(hdc_path, device)
-                res = dev.check_connection(device, timeout=4.0)
+                dev = HdcDevice(
+                    hdc_path,
+                    prefer,
+                    connection_mode=conn_mode,
+                    wireless_host=w_host,
+                    wireless_port=w_port,
+                )
+                # GUI 定时轮询与手动检测保持 auto_connect=False，避免用户主动断开后静默重连
+                res = dev.check_connection(
+                    prefer,
+                    timeout=4.0,
+                    connection_mode=conn_mode,
+                    wireless_host=w_host,
+                    wireless_port=w_port,
+                    auto_connect=False,
+                )
                 if res.ok and res.serial:
                     probed_pid = cfg_snap.profile_id or device_profile_id(res.serial)
                     if manual:
@@ -1233,26 +1695,108 @@ class MainWindow(QMainWindow):
             finally:
                 with self._probe_lock:
                     self._hdc_checking = False
+                    still_current = probe_gen == self._hdc_probe_gen
             if not self._closing:
                 try:
-                    self._probe_signals.hdc_checked.emit(res)
-                    if screen_info is not None:
+                    self._probe_signals.hdc_checked.emit(res, probe_gen, True)
+                    if screen_info is not None and still_current:
                         self._probe_signals.screen_probed.emit(screen_info, probed_pid)
                 except RuntimeError:
                     pass
 
         threading.Thread(target=_job, daemon=True, name="hdc-status-check").start()
 
-    def _on_hdc_checked(self, res: HdcCheckResult) -> None:
+    def _trigger_device_metadata_refresh(self, verified_serial: str) -> bool:
+        """设备从离线恢复连接或切换设备后，在后台异步刷新分辨率与手机休眠时间（严守 M4 不覆盖手改值）。"""
+        serial = (verified_serial or "").strip()
+        if not serial:
+            return False
+        with self._probe_lock:
+            if self._closing or self._sleep_probing or self._wireless_busy:
+                return False
+            self._sleep_probing = True
+            probe_gen = self._hdc_probe_gen
+        cfg_snap = self._sync_connection_cfg_from_ui()
+        hdc_path = cfg_snap.hdc_path
+        fallback_size = cfg_snap.screen_size
+        probed_pid = cfg_snap.profile_id or device_profile_id(serial)
+        apply_recommended = not self._has_saved_keep_awake_interval
+
+        def _job() -> None:
+            screen_info: ScreenSizeInfo | None = None
+            sleep_info: SleepTimeoutInfo | None = None
+            try:
+                dev = HdcDevice(hdc_path, serial)
+                try:
+                    screen_info = dev.get_screen_size(
+                        timeout=5.0,
+                        verified_serial=serial,
+                        fallback=fallback_size,
+                    )
+                except Exception as exc:
+                    screen_info = ScreenSizeInfo(
+                        ok=False,
+                        width=fallback_size[0],
+                        height=fallback_size[1],
+                        source="fallback",
+                        message=f"分辨率探测异常：{type(exc).__name__}: {exc}",
+                    )
+                try:
+                    sleep_info = dev.get_sleep_timeout(timeout=5.0, verified_serial=serial)
+                except Exception as exc:
+                    sleep_info = SleepTimeoutInfo(
+                        ok=False,
+                        timeout_seconds=None,
+                        never_sleep=False,
+                        recommended_interval=DEFAULT_KEEP_AWAKE_INTERVAL,
+                        message=f"读取手机休眠时间异常（{type(exc).__name__}: {exc}），已回退默认 {DEFAULT_KEEP_AWAKE_INTERVAL} 秒",
+                    )
+            finally:
+                with self._probe_lock:
+                    self._sleep_probing = False
+                    still_current = probe_gen == self._hdc_probe_gen
+            if still_current and not self._closing:
+                try:
+                    if screen_info is not None:
+                        self._probe_signals.screen_probed.emit(screen_info, probed_pid)
+                    if sleep_info is not None:
+                        self._probe_signals.sleep_probed.emit(sleep_info, apply_recommended, False)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_job, daemon=True, name="device-meta-refresh").start()
+        return True
+
+    def _on_hdc_checked(
+        self,
+        res: HdcCheckResult,
+        probe_gen: int | None = None,
+        trigger_recovery_refresh: bool = True,
+    ) -> None:
         if self._closing:
             return
+        if probe_gen is not None:
+            with self._probe_lock:
+                is_stale = probe_gen != self._hdc_probe_gen
+                checking_now = self._hdc_checking
+            if is_stale:
+                if not checking_now:
+                    self.btn_check_hdc.setEnabled(True)
+                    self.btn_check_hdc.setText("检测连接")
+                return
+
+        prev_status = self._last_hdc_status
+        prev_serial = self._last_connected_serial
+        self._last_hdc_status = res.status
+        self._last_connected_serial = res.serial if res.ok else ""
+
         self._apply_hdc_badge(res.status)
         if res.ok and res.serial:
             pid = self.cfg.profile_id or device_profile_id(res.serial)
             self._update_profile_and_resolution_chips(profile_id=pid)
         parts = []
         if res.serial:
-            parts.append(f"设备：{res.serial}")
+            parts.append(f"设备：{mask_serial(res.serial)}")
         if res.mode:
             parts.append(f"方式：{res.mode}")
         parts.append(res.message)
@@ -1263,6 +1807,363 @@ class MainWindow(QMainWindow):
         self.lbl_hdc_detail.setToolTip(f"{detail_text}\n详情：{res.detail}" if res.detail else detail_text)
         self.btn_check_hdc.setEnabled(True)
         self.btn_check_hdc.setText("检测连接")
+
+        # 离线恢复为已连接，或设备目标变化时，后台刷新档案、分辨率与休眠时间（严守 M4）
+        became_connected = (
+            trigger_recovery_refresh
+            and res.ok
+            and bool(res.serial)
+            and (prev_status != HdcStatus.CONNECTED or res.serial != prev_serial)
+        )
+        if became_connected:
+            self._trigger_device_metadata_refresh(res.serial)
+
+    def _connect_wireless_clicked(self) -> bool:
+        host_txt = self.edit_wireless_host.text().strip()
+        port_txt = self.edit_wireless_port.text().strip()
+        try:
+            clean_host, clean_port = validate_wireless_endpoint(host_txt, port_txt)
+        except ValueError as exc:
+            msg = str(exc)
+            self.lbl_wireless_hint.setStyleSheet("color: #b42318; font-size: 11px;")
+            self.lbl_wireless_hint.setText(msg)
+            self._append_log(f"无线调试参数无效：{msg}")
+            return False
+
+        with self._probe_lock:
+            if self._closing or self._wireless_busy or self._running:
+                return False
+            self._wireless_busy = True
+            probe_gen = self._bump_hdc_probe_gen_locked()
+
+        self.cfg.connection_mode = "wireless"
+        self.cfg.wireless_host = clean_host
+        self.cfg.wireless_port = clean_port
+        self.btn_connect_wireless.setEnabled(False)
+        self.btn_connect_wireless.setText("连接中...")
+        self.btn_disconnect_wireless.setEnabled(False)
+        self.lbl_wireless_hint.setStyleSheet("color: #215a73; font-size: 11px;")
+        self.lbl_wireless_hint.setText(f"正在连接无线设备 {mask_serial(f'{clean_host}:{clean_port}')}...")
+
+        cfg_snap = self.cfg.copy()
+        hdc_path = cfg_snap.hdc_path
+        fallback_size = cfg_snap.screen_size
+
+        def _job() -> None:
+            conn_res: HdcCheckResult | None = None
+            screen_info: ScreenSizeInfo | None = None
+            sleep_info: SleepTimeoutInfo | None = None
+            probed_pid = cfg_snap.profile_id or device_profile_id(f"{clean_host}:{clean_port}")
+            acquired_sleep_lock = False
+            try:
+                dev = HdcDevice(
+                    hdc_path,
+                    "",
+                    connection_mode="wireless",
+                    wireless_host=clean_host,
+                    wireless_port=clean_port,
+                )
+                action_res = dev.connect_wireless(clean_host, clean_port, timeout=10.0)
+                if action_res.ok:
+                    conn_res = dev.check_connection(
+                        "",
+                        timeout=4.0,
+                        connection_mode="wireless",
+                        wireless_host=clean_host,
+                        wireless_port=clean_port,
+                        auto_connect=False,
+                    )
+                    if conn_res.ok and conn_res.serial:
+                        probed_pid = cfg_snap.profile_id or device_profile_id(conn_res.serial)
+                        with self._probe_lock:
+                            if not self._sleep_probing:
+                                self._sleep_probing = True
+                                acquired_sleep_lock = True
+                        if acquired_sleep_lock:
+                            try:
+                                screen_info = dev.get_screen_size(
+                                    timeout=5.0,
+                                    verified_serial=conn_res.serial,
+                                    fallback=fallback_size,
+                                )
+                            except Exception as exc:
+                                screen_info = ScreenSizeInfo(
+                                    ok=False,
+                                    width=fallback_size[0],
+                                    height=fallback_size[1],
+                                    source="fallback",
+                                    message=f"分辨率探测异常：{type(exc).__name__}: {exc}",
+                                )
+                            try:
+                                sleep_info = dev.get_sleep_timeout(timeout=5.0, verified_serial=conn_res.serial)
+                            except Exception as exc:
+                                sleep_info = SleepTimeoutInfo(
+                                    ok=False,
+                                    timeout_seconds=None,
+                                    never_sleep=False,
+                                    recommended_interval=DEFAULT_KEEP_AWAKE_INTERVAL,
+                                    message=f"读取手机休眠时间异常（{type(exc).__name__}: {exc}），已回退默认 {DEFAULT_KEEP_AWAKE_INTERVAL} 秒",
+                                )
+            except Exception as exc:
+                action_res = WirelessActionResult(
+                    ok=False,
+                    endpoint=f"{clean_host}:{clean_port}",
+                    message=f"无线连接异常：{type(exc).__name__}: {exc}",
+                    detail=str(exc),
+                )
+            finally:
+                with self._probe_lock:
+                    if acquired_sleep_lock:
+                        self._sleep_probing = False
+                    self._wireless_busy = False
+            if not self._closing:
+                try:
+                    self._probe_signals.wireless_connected.emit(
+                        action_res,
+                        conn_res,
+                        screen_info,
+                        sleep_info,
+                        probed_pid,
+                        probe_gen,
+                    )
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_job, daemon=True, name="wireless-connect").start()
+        return True
+
+    def _on_wireless_connected(
+        self,
+        action_res: WirelessActionResult,
+        conn_res: HdcCheckResult | None,
+        screen_info: ScreenSizeInfo | None,
+        sleep_info: SleepTimeoutInfo | None,
+        probed_pid: str,
+        probe_gen: int | None = None,
+    ) -> None:
+        if self._closing:
+            return
+        self.btn_connect_wireless.setText("连接无线")
+        self.btn_connect_wireless.setEnabled(not self._running)
+        self.btn_disconnect_wireless.setEnabled(not self._running)
+        if action_res.ok:
+            self.lbl_wireless_hint.setStyleSheet("color: #157347; font-size: 11px;")
+            self.lbl_wireless_hint.setText(action_res.message)
+            self._append_log(f"无线调试：{action_res.message}")
+        else:
+            self.lbl_wireless_hint.setStyleSheet("color: #b42318; font-size: 11px;")
+            self.lbl_wireless_hint.setText(action_res.message)
+            self._append_log(f"无线调试失败：{action_res.message}")
+        if probe_gen is not None:
+            with self._probe_lock:
+                if probe_gen != self._hdc_probe_gen:
+                    return
+        if conn_res is not None:
+            self._on_hdc_checked(conn_res, probe_gen=probe_gen, trigger_recovery_refresh=False)
+        if screen_info is not None:
+            self._on_screen_probed(screen_info, probed_pid)
+        if sleep_info is not None:
+            self._on_sleep_probed(
+                sleep_info,
+                apply_recommended=not self._has_saved_keep_awake_interval,
+                is_manual=False,
+            )
+
+    def _disconnect_wireless_clicked(self) -> bool:
+        host_txt = self.edit_wireless_host.text().strip()
+        port_txt = self.edit_wireless_port.text().strip()
+        if not host_txt and not port_txt and self._last_connected_serial and ":" in self._last_connected_serial:
+            try:
+                clean_host, clean_port = parse_wireless_endpoint(self._last_connected_serial)
+            except ValueError:
+                clean_host, clean_port = "", 0
+        else:
+            try:
+                clean_host, clean_port = validate_wireless_endpoint(host_txt, port_txt)
+            except ValueError as exc:
+                msg = str(exc)
+                self.lbl_wireless_hint.setStyleSheet("color: #b42318; font-size: 11px;")
+                self.lbl_wireless_hint.setText(msg)
+                self._append_log(f"断开无线参数无效：{msg}")
+                return False
+
+        if not clean_host or not clean_port:
+            msg = "请先填写要断开的无线调试 IP 地址与端口"
+            self.lbl_wireless_hint.setStyleSheet("color: #b42318; font-size: 11px;")
+            self.lbl_wireless_hint.setText(msg)
+            return False
+
+        with self._probe_lock:
+            if self._closing or self._wireless_busy or self._running:
+                return False
+            self._wireless_busy = True
+            probe_gen = self._bump_hdc_probe_gen_locked()
+
+        self.btn_connect_wireless.setEnabled(False)
+        self.btn_disconnect_wireless.setEnabled(False)
+        self.btn_disconnect_wireless.setText("断开中...")
+        self.lbl_wireless_hint.setStyleSheet("color: #215a73; font-size: 11px;")
+        self.lbl_wireless_hint.setText(f"正在断开无线设备 {mask_serial(f'{clean_host}:{clean_port}')}...")
+
+        cfg_snap = self._sync_connection_cfg_from_ui()
+        hdc_path = cfg_snap.hdc_path
+        conn_mode = cfg_snap.connection_mode
+
+        def _job() -> None:
+            conn_res: HdcCheckResult | None = None
+            try:
+                dev = HdcDevice(
+                    hdc_path,
+                    "",
+                    connection_mode=conn_mode,
+                    wireless_host=clean_host,
+                    wireless_port=clean_port,
+                )
+                action_res = dev.disconnect_wireless(clean_host, clean_port, timeout=8.0)
+                conn_res = dev.check_connection(
+                    "",
+                    timeout=4.0,
+                    connection_mode=conn_mode,
+                    wireless_host=clean_host,
+                    wireless_port=clean_port,
+                    auto_connect=False,
+                )
+            except Exception as exc:
+                action_res = WirelessActionResult(
+                    ok=False,
+                    endpoint=f"{clean_host}:{clean_port}",
+                    message=f"断开无线异常：{type(exc).__name__}: {exc}",
+                    detail=str(exc),
+                )
+            finally:
+                with self._probe_lock:
+                    self._wireless_busy = False
+            if not self._closing:
+                try:
+                    self._probe_signals.wireless_disconnected.emit(action_res, conn_res, probe_gen)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_job, daemon=True, name="wireless-disconnect").start()
+        return True
+
+    def _on_wireless_disconnected(
+        self,
+        action_res: WirelessActionResult,
+        conn_res: HdcCheckResult | None,
+        probe_gen: int | None = None,
+    ) -> None:
+        if self._closing:
+            return
+        self.btn_disconnect_wireless.setText("断开")
+        self.btn_connect_wireless.setEnabled(not self._running)
+        self.btn_disconnect_wireless.setEnabled(not self._running)
+        if action_res.ok:
+            self.lbl_wireless_hint.setStyleSheet("color: #52606d; font-size: 11px;")
+            self.lbl_wireless_hint.setText(action_res.message)
+            self._append_log(f"无线调试：{action_res.message}")
+        else:
+            self.lbl_wireless_hint.setStyleSheet("color: #b45309; font-size: 11px;")
+            self.lbl_wireless_hint.setText(action_res.message)
+            self._append_log(f"断开无线提示：{action_res.message}")
+        if conn_res is not None:
+            self._on_hdc_checked(conn_res, probe_gen=probe_gen, trigger_recovery_refresh=False)
+
+    # ---------- 右侧【获取最新画面】 ----------
+    def _trigger_snapshot_refresh(self) -> bool:
+        """在后台线程通过当前已连接 HDC 设备抓取最新一帧画面，不阻塞主线程且不向 shots/ 落盘。"""
+        with self._probe_lock:
+            if self._closing or self._snapshot_fetching or self._running:
+                return False
+            self._snapshot_fetching = True
+        self.btn_refresh_snapshot.setEnabled(False)
+        self.btn_refresh_snapshot.setText("获取中...")
+        cfg_snap = self._sync_connection_cfg_from_ui()
+        hdc_path = cfg_snap.hdc_path
+        conn_mode = cfg_snap.connection_mode
+        w_host = cfg_snap.wireless_host
+        w_port = cfg_snap.wireless_port
+        prefer = cfg_snap.effective_prefer_device()
+
+        def _job() -> None:
+            try:
+                dev = HdcDevice(
+                    hdc_path,
+                    prefer,
+                    connection_mode=conn_mode,
+                    wireless_host=w_host,
+                    wireless_port=w_port,
+                )
+                img, serial = dev.capture_snapshot_image(
+                    prefer=prefer,
+                    connection_mode=conn_mode,
+                    wireless_host=w_host,
+                    wireless_port=w_port,
+                    auto_connect=False,
+                )
+            except Exception as exc:
+                err = str(exc) or f"{type(exc).__name__}"
+                with self._probe_lock:
+                    self._snapshot_fetching = False
+                if not self._closing:
+                    try:
+                        self._probe_signals.snapshot_failed.emit(err)
+                    except RuntimeError:
+                        pass
+                return
+            with self._probe_lock:
+                self._snapshot_fetching = False
+            if not self._closing:
+                try:
+                    self._probe_signals.snapshot_captured.emit(img, serial)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_job, daemon=True, name="live-snapshot-fetch").start()
+        return True
+
+    def _render_preview_pixmap(self, pix: QPixmap) -> None:
+        if pix.isNull():
+            return
+        self._last_preview_pixmap = pix
+        w = max(200, self.preview.width() - 12)
+        h = max(300, self.preview.height() - 12)
+        self.preview.setPixmap(
+            pix.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        )
+
+    def _on_snapshot_captured(self, pil_img: Image.Image, serial: str) -> None:
+        if self._closing:
+            return
+        self.btn_refresh_snapshot.setText("获取最新画面")
+        self.btn_refresh_snapshot.setEnabled(not self._running)
+        pix = _pil_to_qpixmap(pil_img)
+        self._last_preview_ts = time.time()
+        self._render_preview_pixmap(pix)
+        w, h = pil_img.size
+        if w >= 100 and h >= 100:
+            self._resolution_probed = True
+            self.cfg.screen_size = (w, h)
+            pid = (self.cfg.profile_id or device_profile_id(serial)) if serial else None
+            self._update_profile_and_resolution_chips(
+                profile_id=pid,
+                screen_size=(w, h),
+                source="获取最新画面",
+            )
+        if not self._running:
+            self._set_status("已刷新最新画面")
+        self._append_log(f"已获取最新画面：{w}×{h}（设备：{mask_serial(serial)}）")
+
+    def _on_snapshot_failed(self, err_msg: str) -> None:
+        if self._closing:
+            return
+        self.btn_refresh_snapshot.setText("获取最新画面")
+        self.btn_refresh_snapshot.setEnabled(not self._running)
+        if not self._running:
+            self._set_status("获取画面失败")
+        if self._last_preview_pixmap is None:
+            self.preview.setText(f"获取最新画面失败\n{err_msg}")
+        self._append_log(f"获取最新画面失败：{err_msg}")
 
     def _on_screen_probed(self, info: ScreenSizeInfo, profile_id: str) -> None:
         if self._closing:
@@ -1286,14 +2187,23 @@ class MainWindow(QMainWindow):
             self.btn_read_sleep.setText("读取中...")
             self.lbl_sleep_info.setText("正在后台读取手机休眠时间...")
             self.lbl_sleep_info.setStyleSheet("color: #215a73; font-size: 11px;")
-        cfg_snap = self.cfg.copy()
+        cfg_snap = self._sync_connection_cfg_from_ui()
         hdc_path = cfg_snap.hdc_path
-        device = cfg_snap.device
+        conn_mode = cfg_snap.connection_mode
+        w_host = cfg_snap.wireless_host
+        w_port = cfg_snap.wireless_port
+        prefer = cfg_snap.effective_prefer_device()
 
         def _job() -> None:
             try:
-                dev = HdcDevice(hdc_path, device)
-                info = dev.get_sleep_timeout(device, timeout=5.0)
+                dev = HdcDevice(
+                    hdc_path,
+                    prefer,
+                    connection_mode=conn_mode,
+                    wireless_host=w_host,
+                    wireless_port=w_port,
+                )
+                info = dev.get_sleep_timeout(prefer, timeout=5.0)
             except Exception as exc:
                 info = SleepTimeoutInfo(
                     ok=False,
@@ -1321,8 +2231,11 @@ class MainWindow(QMainWindow):
     ) -> None:
         if self._closing:
             return
-        self.btn_read_sleep.setEnabled(True)
-        self.btn_read_sleep.setText("读取休眠并填充")
+        with self._probe_lock:
+            sleep_busy = self._sleep_probing
+        if is_manual or not sleep_busy:
+            self.btn_read_sleep.setEnabled(True)
+            self.btn_read_sleep.setText("读取休眠并填充")
         should_fill = bool(apply_recommended and info.ok and (is_manual or not self._user_edited_keep_awake))
         if should_fill:
             self._set_keep_awake_spin_programmatically(int(info.recommended_interval))
@@ -1339,7 +2252,7 @@ class MainWindow(QMainWindow):
 
     # ---------- 一键校准向导与采图补模板 ----------
     def _open_calibration_wizard(self) -> None:
-        cfg_snap = self.cfg.copy()
+        cfg_snap = self._sync_connection_cfg_from_ui()
         profile = DeviceProfile.load(self.current_profile_id, is_profile_id=True)
         profile.update_screen_size(*self.current_screen_size)
         dlg = CalibrationWizardDialog(self, cfg=cfg_snap, profile=profile)
@@ -1362,7 +2275,7 @@ class MainWindow(QMainWindow):
             )
 
     def _open_template_capture(self) -> None:
-        cfg_snap = self.cfg.copy()
+        cfg_snap = self._sync_connection_cfg_from_ui()
         dlg = TemplateCaptureDialog(self, cfg=cfg_snap)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.saved_path is not None:
             if self.engine is not None:
@@ -1398,17 +2311,9 @@ class MainWindow(QMainWindow):
         name = self._current_crop_name()
         try:
             cfg = self._apply_ui_to_config()
-            dev = HdcDevice(cfg.hdc_path, cfg.device)
-            dev.ensure_hdc()
-            dev.connect(cfg.device)
-            shot_path = dev.screenshot("calib")
+            img, _serial = _capture_pil_from_device(cfg)
         except Exception as exc:
             QMessageBox.warning(self, "采集种子图标", f"无法获取手机截图：{exc}")
-            return
-        try:
-            img = Image.open(shot_path).convert("RGB")
-        except OSError as exc:
-            QMessageBox.warning(self, "采集种子图标", f"无法读取截图：{exc}")
             return
         full_w, full_h = img.size
         self._update_profile_and_resolution_chips(screen_size=(full_w, full_h), source="截屏")
@@ -1482,14 +2387,17 @@ class MainWindow(QMainWindow):
         if not files:
             return
         latest = max(files, key=lambda p: p.stat().st_mtime)
-        pix = QPixmap(str(latest))
-        if pix.isNull():
-            return
-        # 仅在尚未完成实时分辨率探活，或当前运行会话产出的新截图时才更新顶部 Chip，防止旧 shots 覆盖实时分辨率
         try:
             latest_mtime = latest.stat().st_mtime
         except OSError:
             latest_mtime = 0.0
+        # 避免旧 shots 文件覆盖用户刚手动点击【获取最新画面】得到的实时帧
+        if self._last_preview_ts > 0.0 and latest_mtime <= self._last_preview_ts:
+            return
+        pix = QPixmap(str(latest))
+        if pix.isNull():
+            return
+        # 仅在尚未完成实时分辨率探活，或当前运行会话产出的新截图时才更新顶部 Chip，防止旧 shots 覆盖实时分辨率
         is_live_session_shot = (
             latest_mtime >= self._session_start_ts
             and self.worker is not None
@@ -1497,15 +2405,17 @@ class MainWindow(QMainWindow):
         )
         if pix.width() >= 100 and pix.height() >= 100 and (not self._resolution_probed or is_live_session_shot):
             self._update_profile_and_resolution_chips(screen_size=(pix.width(), pix.height()))
-        w = max(200, self.preview.width() - 12)
-        h = max(300, self.preview.height() - 12)
-        self.preview.setPixmap(
-            pix.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        )
+        self._render_preview_pixmap(pix)
 
     # ---------- 运行控制 ----------
     def _apply_ui_to_config(self) -> Config:
         cfg = Config.load()
+        cfg.connection_mode = self._current_connection_mode()
+        cfg.wireless_host = self.edit_wireless_host.text().strip()
+        port_txt = self.edit_wireless_port.text().strip()
+        cfg.wireless_port = port_txt if port_txt else 0  # type: ignore[assignment]
+        cfg.normalize()
+        cfg.device = cfg.effective_prefer_device()
         cfg.maturity_seconds = int(self.spin_maturity.value())
         cfg.check_interval = int(self.spin_interval.value())
         cfg.click_interval_ms = int(self.spin_click.value())
@@ -1534,6 +2444,7 @@ class MainWindow(QMainWindow):
         self.log_view.verticalScrollBar().setValue(self.log_view.verticalScrollBar().maximum())
 
     def _set_running(self, running: bool) -> None:
+        self._running = bool(running)
         for btn in (
             self.btn_start,
             self.btn_once,
@@ -1544,6 +2455,12 @@ class MainWindow(QMainWindow):
             self.btn_seed_calibrate,
         ):
             btn.setEnabled(not running)
+        self.btn_refresh_snapshot.setEnabled((not running) and (not self._snapshot_fetching))
+        self.combo_conn_mode.setEnabled(not running)
+        self.edit_wireless_host.setEnabled(not running)
+        self.edit_wireless_port.setEnabled(not running)
+        self.btn_connect_wireless.setEnabled((not running) and (not self._wireless_busy))
+        self.btn_disconnect_wireless.setEnabled((not running) and (not self._wireless_busy))
         self.btn_stop.setEnabled(running)
         if hasattr(self, "_hdc_timer"):
             self._hdc_timer.setInterval(HDC_CHECK_RUNNING_MS if running else HDC_CHECK_IDLE_MS)
@@ -1582,6 +2499,16 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
+        self._qr_pinned = False
+        if hasattr(self, "_qr_hide_timer"):
+            self._qr_hide_timer.stop()
+        if hasattr(self, "_wechat_qr_popup") and self._wechat_qr_popup is not None:
+            try:
+                self._wechat_qr_popup.hide()
+                self._wechat_qr_popup.close()
+                self._wechat_qr_popup.deleteLater()
+            except RuntimeError:
+                pass
         if self.engine is not None:
             self.engine.stop()
         if hasattr(self, "_hdc_timer"):
