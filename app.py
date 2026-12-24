@@ -1,6 +1,7 @@
 """鸿蒙星空自动化助手 - PySide6 图形界面。"""
 from __future__ import annotations
 
+import json
 import sys
 import threading
 from pathlib import Path
@@ -28,8 +29,16 @@ from PySide6.QtWidgets import (
 from PIL import Image
 
 from xingkong import __version__, crops
-from xingkong.config import Config, LOGS_DIR, SHOTS_DIR
-from xingkong.device import HdcDevice
+from xingkong.config import (
+    CONFIG_PATH,
+    Config,
+    DEFAULT_KEEP_AWAKE_INTERVAL,
+    LOGS_DIR,
+    MAX_KEEP_AWAKE_INTERVAL,
+    MIN_KEEP_AWAKE_INTERVAL,
+    SHOTS_DIR,
+)
+from xingkong.device import HdcCheckResult, HdcDevice, HdcStatus, SleepTimeoutInfo
 from xingkong.engine import AutomationEngine
 
 
@@ -56,6 +65,35 @@ class Signals(QObject):
     log = Signal(str)
     status = Signal(str)
     finished = Signal(bool)
+
+
+class ProbeSignals(QObject):
+    hdc_checked = Signal(object)
+    sleep_probed = Signal(object, bool, bool)
+
+
+HDC_CHECK_IDLE_MS = 5000
+HDC_CHECK_RUNNING_MS = 20000
+
+HDC_BADGE_STYLES: dict[HdcStatus | None, tuple[str, str]] = {
+    None: ("… 检测中", "background:#e8f1f5; color:#215a73; border-radius:9px; padding:3px 10px; font-weight:600;"),
+    HdcStatus.CONNECTED: (
+        "● 已连接",
+        "background:#e6f6ef; color:#157347; border:1px solid #b7e4cf; border-radius:9px; padding:3px 10px; font-weight:700;",
+    ),
+    HdcStatus.NO_DEVICE: (
+        "○ 未检测到设备",
+        "background:#f1f3f5; color:#52606d; border:1px solid #d9e2ec; border-radius:9px; padding:3px 10px; font-weight:700;",
+    ),
+    HdcStatus.OFFLINE_OR_UNAUTHORIZED: (
+        "▲ 离线/未授权",
+        "background:#fff4e5; color:#b45309; border:1px solid #f7d29c; border-radius:9px; padding:3px 10px; font-weight:700;",
+    ),
+    HdcStatus.HDC_ERROR: (
+        "✕ HDC 异常",
+        "background:#fdecec; color:#b42318; border:1px solid #f5c2c0; border-radius:9px; padding:3px 10px; font-weight:700;",
+    ),
+}
 
 
 class Worker(threading.Thread):
@@ -89,10 +127,20 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"鸿蒙星空自动化助手 v{__version__}")
-        self.resize(920, 700)
+        self.resize(960, 780)
+        self._has_saved_keep_awake_interval = self._config_has_key("keep_awake_interval")
         self.cfg = Config.load()
         self.engine: AutomationEngine | None = None
         self.worker: Worker | None = None
+        self._closing = False
+        self._probe_lock = threading.Lock()
+        self._hdc_checking = False
+        self._sleep_probing = False
+        self._user_edited_keep_awake = False
+        self._programmatic_keep_awake_update = False
+        self._probe_signals = ProbeSignals(self)
+        self._probe_signals.hdc_checked.connect(self._on_hdc_checked)
+        self._probe_signals.sleep_probed.connect(self._on_sleep_probed)
         self._build_ui()
         self._load_config_into_ui()
         self._load_recent_log()
@@ -100,6 +148,20 @@ class MainWindow(QMainWindow):
         self._preview_timer.timeout.connect(self._refresh_preview)
         self._preview_timer.start(1200)
         self._refresh_preview()
+        self._hdc_timer = QTimer(self)
+        self._hdc_timer.timeout.connect(self._on_hdc_timer_tick)
+        self._hdc_timer.start(HDC_CHECK_IDLE_MS)
+        self._start_initial_probe()
+
+    @staticmethod
+    def _config_has_key(key: str) -> bool:
+        if not CONFIG_PATH.exists():
+            return False
+        try:
+            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            return isinstance(raw, dict) and key in raw
+        except (OSError, ValueError, TypeError):
+            return False
 
     # ---------- UI ----------
     def _build_ui(self) -> None:
@@ -122,6 +184,27 @@ class MainWindow(QMainWindow):
         self.status_pill.setObjectName("statusPill")
         header.addWidget(self.status_pill)
         root.addLayout(header)
+
+        # HDC 连接状态栏（后台轻量定时检测，不阻塞界面）
+        hdc_card = QFrame()
+        hdc_card.setObjectName("card")
+        hdc_row = QHBoxLayout(hdc_card)
+        hdc_row.setContentsMargins(14, 9, 14, 9)
+        hdc_row.setSpacing(10)
+        hdc_caption = QLabel("HDC 连接")
+        hdc_caption.setStyleSheet("font-weight: 600; color: #215a73;")
+        self.lbl_hdc_badge = QLabel()
+        self._apply_hdc_badge(None)
+        self.lbl_hdc_detail = QLabel("正在后台检测设备连接状态...")
+        self.lbl_hdc_detail.setStyleSheet("color: #4a5c68; font-size: 12px;")
+        self.lbl_hdc_detail.setWordWrap(False)
+        self.btn_check_hdc = QPushButton("检测连接")
+        self.btn_check_hdc.setToolTip("立即在后台重新检测 HDC 设备连接状态")
+        hdc_row.addWidget(hdc_caption)
+        hdc_row.addWidget(self.lbl_hdc_badge)
+        hdc_row.addWidget(self.lbl_hdc_detail, 1)
+        hdc_row.addWidget(self.btn_check_hdc)
+        root.addWidget(hdc_card)
 
         body = QHBoxLayout()
         body.setSpacing(12)
@@ -167,6 +250,23 @@ class MainWindow(QMainWindow):
         self.spin_unlocked.setRange(1, 24)
         self.spin_unlocked.setSuffix(" 块")
         self.chk_launch = QCheckBox("不在前台时自动拉起鸿蒙星空")
+        self.chk_keep_awake = QCheckBox("开启防休眠/防锁屏保活（等待期定时点击安全天空点）")
+        self.spin_keep_awake = QSpinBox()
+        self.spin_keep_awake.setRange(MIN_KEEP_AWAKE_INTERVAL, MAX_KEEP_AWAKE_INTERVAL)
+        self.spin_keep_awake.setSuffix(" 秒")
+        self.spin_keep_awake.setToolTip("等待作物成熟期间，每隔该秒数点击一次安全天空点以防手机自动休眠锁屏")
+        self.btn_read_sleep = QPushButton("读取休眠并填充")
+        self.btn_read_sleep.setToolTip("只读探测手机系统屏幕休眠时间，并自动计算填充安全保活间隔")
+        keep_row = QHBoxLayout()
+        keep_row.setContentsMargins(0, 0, 0, 0)
+        keep_row.addWidget(self.spin_keep_awake)
+        keep_row.addWidget(self.btn_read_sleep)
+        keep_row.addStretch(1)
+        keep_wrap = QWidget()
+        keep_wrap.setLayout(keep_row)
+        self.lbl_sleep_info = QLabel("手机休眠时间：正在后台读取...")
+        self.lbl_sleep_info.setWordWrap(True)
+        self.lbl_sleep_info.setStyleSheet("color: #5f7483; font-size: 11px;")
         self.combo_crop = QComboBox()
         self.combo_crop.setEditable(True)
         self.combo_crop.addItems(crops.preset_names())
@@ -186,6 +286,9 @@ class MainWindow(QMainWindow):
         form.addRow("连点间隔", self.spin_click)
         form.addRow("已解锁地块数", self.spin_unlocked)
         form.addRow("", self.chk_launch)
+        form.addRow("", self.chk_keep_awake)
+        form.addRow("保活点击间隔", keep_wrap)
+        form.addRow("手机休眠探测", self.lbl_sleep_info)
         left.addWidget(form_card)
 
         friend_card = QFrame()
@@ -249,6 +352,10 @@ class MainWindow(QMainWindow):
         self.btn_collect_friend.clicked.connect(lambda: self._start("collect_friend"))
         self.btn_tour.clicked.connect(lambda: self._start("tour_friends"))
         self.btn_stop.clicked.connect(self._stop)
+        self.btn_check_hdc.clicked.connect(lambda: self._trigger_hdc_check(manual=True))
+        self.btn_read_sleep.clicked.connect(lambda: self._trigger_sleep_probe(apply_recommended=True, manual=True))
+        self.chk_keep_awake.toggled.connect(self._on_keep_awake_toggled)
+        self.spin_keep_awake.valueChanged.connect(self._on_keep_awake_value_changed)
         self.combo_crop.activated.connect(self._on_crop_selected)
         self.combo_crop.currentTextChanged.connect(lambda _t: self._update_seed_status())
         self.btn_seed_calibrate.clicked.connect(self._calibrate_seed_icon)
@@ -262,9 +369,212 @@ class MainWindow(QMainWindow):
         self.spin_interval.setValue(int(self.cfg.check_interval))
         self.spin_click.setValue(int(self.cfg.click_interval_ms))
         self.chk_launch.setChecked(bool(self.cfg.auto_launch))
+        self.chk_keep_awake.setChecked(bool(self.cfg.keep_awake_enabled))
+        self._set_keep_awake_spin_programmatically(int(self.cfg.keep_awake_interval))
+        self.spin_keep_awake.setEnabled(bool(self.cfg.keep_awake_enabled))
         self.spin_unlocked.setValue(self._read_unlocked())
         self.spin_friend_limit.setValue(int(getattr(self.cfg, "friend_tour_limit", 23)))
         self._update_seed_status()
+
+    def _on_keep_awake_toggled(self, checked: bool) -> None:
+        self.spin_keep_awake.setEnabled(bool(checked))
+
+    def _on_keep_awake_value_changed(self, _value: int) -> None:
+        if not self._programmatic_keep_awake_update:
+            self._user_edited_keep_awake = True
+
+    def _set_keep_awake_spin_programmatically(self, value: int) -> None:
+        clamped = max(MIN_KEEP_AWAKE_INTERVAL, min(MAX_KEEP_AWAKE_INTERVAL, int(value)))
+        self._programmatic_keep_awake_update = True
+        try:
+            self.spin_keep_awake.setValue(clamped)
+        finally:
+            self._programmatic_keep_awake_update = False
+
+    # ---------- HDC 连接与休眠时间后台探测 ----------
+    def _apply_hdc_badge(self, status: HdcStatus | None) -> None:
+        text, style = HDC_BADGE_STYLES.get(status, HDC_BADGE_STYLES[None])
+        self.lbl_hdc_badge.setText(text)
+        self.lbl_hdc_badge.setStyleSheet(style)
+
+    def _start_initial_probe(self) -> None:
+        """启动后异步执行一次 HDC 检测与手机休眠时间探测，不阻塞界面。"""
+        with self._probe_lock:
+            if self._closing or self._hdc_checking or self._sleep_probing:
+                return
+            self._hdc_checking = True
+            self._sleep_probing = True
+        cfg_snap = self.cfg.copy()
+        hdc_path = cfg_snap.hdc_path
+        device = cfg_snap.device
+        apply_recommended = not self._has_saved_keep_awake_interval
+
+        def _job() -> None:
+            sleep_info: SleepTimeoutInfo | None = None
+            try:
+                dev = HdcDevice(hdc_path, device)
+                try:
+                    conn = dev.check_connection(device, timeout=4.0)
+                except Exception as exc:
+                    conn = HdcCheckResult(
+                        status=HdcStatus.HDC_ERROR,
+                        ok=False,
+                        message="HDC 执行异常",
+                        detail=f"{type(exc).__name__}: {exc}",
+                    )
+                if not self._closing:
+                    try:
+                        self._probe_signals.hdc_checked.emit(conn)
+                    except RuntimeError:
+                        return
+                try:
+                    if conn.ok and conn.serial:
+                        sleep_info = dev.get_sleep_timeout(timeout=5.0, verified_serial=conn.serial)
+                    else:
+                        sleep_info = SleepTimeoutInfo(
+                            ok=False,
+                            timeout_seconds=None,
+                            never_sleep=False,
+                            recommended_interval=DEFAULT_KEEP_AWAKE_INTERVAL,
+                            message=f"未读取手机休眠时间（{conn.message}），已使用默认值 {DEFAULT_KEEP_AWAKE_INTERVAL} 秒",
+                        )
+                except Exception as exc:
+                    sleep_info = SleepTimeoutInfo(
+                        ok=False,
+                        timeout_seconds=None,
+                        never_sleep=False,
+                        recommended_interval=DEFAULT_KEEP_AWAKE_INTERVAL,
+                        message=f"读取手机休眠时间异常（{type(exc).__name__}: {exc}），已回退默认 {DEFAULT_KEEP_AWAKE_INTERVAL} 秒",
+                    )
+            finally:
+                with self._probe_lock:
+                    self._hdc_checking = False
+                    self._sleep_probing = False
+            if sleep_info is not None and not self._closing:
+                try:
+                    self._probe_signals.sleep_probed.emit(sleep_info, apply_recommended, False)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_job, daemon=True, name="startup-hdc-probe").start()
+
+    def _on_hdc_timer_tick(self) -> None:
+        if self._closing:
+            return
+        self._trigger_hdc_check(manual=False)
+
+    def _trigger_hdc_check(self, manual: bool = False) -> None:
+        with self._probe_lock:
+            if self._closing or self._hdc_checking:
+                return
+            self._hdc_checking = True
+        if manual:
+            self.btn_check_hdc.setEnabled(False)
+            self.btn_check_hdc.setText("检测中...")
+        cfg_snap = self.cfg.copy()
+        hdc_path = cfg_snap.hdc_path
+        device = cfg_snap.device
+
+        def _job() -> None:
+            try:
+                dev = HdcDevice(hdc_path, device)
+                res = dev.check_connection(device, timeout=4.0)
+            except Exception as exc:
+                res = HdcCheckResult(
+                    status=HdcStatus.HDC_ERROR,
+                    ok=False,
+                    message="HDC 执行异常",
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+            finally:
+                with self._probe_lock:
+                    self._hdc_checking = False
+            if not self._closing:
+                try:
+                    self._probe_signals.hdc_checked.emit(res)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_job, daemon=True, name="hdc-status-check").start()
+
+    def _on_hdc_checked(self, res: HdcCheckResult) -> None:
+        if self._closing:
+            return
+        self._apply_hdc_badge(res.status)
+        parts = []
+        if res.serial:
+            parts.append(f"设备：{res.serial}")
+        if res.mode:
+            parts.append(f"方式：{res.mode}")
+        parts.append(res.message)
+        if not res.ok and res.detail and res.detail not in res.message:
+            parts.append(f"({res.detail})")
+        detail_text = "  |  ".join(parts)
+        self.lbl_hdc_detail.setText(detail_text)
+        self.lbl_hdc_detail.setToolTip(f"{detail_text}\n详情：{res.detail}" if res.detail else detail_text)
+        self.btn_check_hdc.setEnabled(True)
+        self.btn_check_hdc.setText("检测连接")
+
+    def _trigger_sleep_probe(self, apply_recommended: bool = True, manual: bool = False) -> None:
+        with self._probe_lock:
+            if self._closing or self._sleep_probing:
+                return
+            self._sleep_probing = True
+        if manual:
+            self.btn_read_sleep.setEnabled(False)
+            self.btn_read_sleep.setText("读取中...")
+            self.lbl_sleep_info.setText("正在后台读取手机休眠时间...")
+            self.lbl_sleep_info.setStyleSheet("color: #215a73; font-size: 11px;")
+        cfg_snap = self.cfg.copy()
+        hdc_path = cfg_snap.hdc_path
+        device = cfg_snap.device
+
+        def _job() -> None:
+            try:
+                dev = HdcDevice(hdc_path, device)
+                info = dev.get_sleep_timeout(device, timeout=5.0)
+            except Exception as exc:
+                info = SleepTimeoutInfo(
+                    ok=False,
+                    timeout_seconds=None,
+                    never_sleep=False,
+                    recommended_interval=DEFAULT_KEEP_AWAKE_INTERVAL,
+                    message=f"读取手机休眠时间失败（{type(exc).__name__}: {exc}），已回退默认 {DEFAULT_KEEP_AWAKE_INTERVAL} 秒",
+                )
+            finally:
+                with self._probe_lock:
+                    self._sleep_probing = False
+            if not self._closing:
+                try:
+                    self._probe_signals.sleep_probed.emit(info, apply_recommended, manual)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_job, daemon=True, name="sleep-timeout-probe").start()
+
+    def _on_sleep_probed(
+        self,
+        info: SleepTimeoutInfo,
+        apply_recommended: bool,
+        is_manual: bool = False,
+    ) -> None:
+        if self._closing:
+            return
+        self.btn_read_sleep.setEnabled(True)
+        self.btn_read_sleep.setText("读取休眠并填充")
+        should_fill = bool(apply_recommended and info.ok and (is_manual or not self._user_edited_keep_awake))
+        if should_fill:
+            self._set_keep_awake_spin_programmatically(int(info.recommended_interval))
+        if info.ok:
+            if info.never_sleep:
+                self.lbl_sleep_info.setStyleSheet("color: #157347; font-size: 11px;")
+            else:
+                self.lbl_sleep_info.setStyleSheet("color: #1f8a70; font-size: 11px;")
+            suffix = "（已自动填充）" if should_fill else ""
+            self.lbl_sleep_info.setText(f"{info.message}{suffix}")
+        else:
+            self.lbl_sleep_info.setStyleSheet("color: #b45309; font-size: 11px;")
+            self.lbl_sleep_info.setText(info.message)
 
     def _current_crop_name(self) -> str:
         name = self.combo_crop.currentText().strip()
@@ -397,14 +707,16 @@ class MainWindow(QMainWindow):
         cfg.check_interval = int(self.spin_interval.value())
         cfg.click_interval_ms = int(self.spin_click.value())
         cfg.auto_launch = bool(self.chk_launch.isChecked())
+        cfg.keep_awake_enabled = bool(self.chk_keep_awake.isChecked())
+        cfg.keep_awake_interval = int(self.spin_keep_awake.value())
         cfg.friend_tour_limit = int(self.spin_friend_limit.value())
         cfg.crop_name = self._current_crop_name()
-        cfg.maturity_seconds = int(self.spin_maturity.value())
+        cfg.normalize()
         cfg.save()
+        self.cfg = cfg.copy()
+        self._user_edited_keep_awake = True
         # 更新/写入校准文件的已解锁地块数
         try:
-            import json
-
             path = Path(cfg.grid_path)
             data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
             data["unlocked_count"] = int(self.spin_unlocked.value())
@@ -422,6 +734,11 @@ class MainWindow(QMainWindow):
         for btn in (self.btn_start, self.btn_once, self.btn_collect_friend, self.btn_tour):
             btn.setEnabled(not running)
         self.btn_stop.setEnabled(running)
+        # 引擎运行期间降低定时 HDC 检测频率，减少与高频 HDC 操作的并发竞争
+        if hasattr(self, "_hdc_timer"):
+            self._hdc_timer.setInterval(HDC_CHECK_RUNNING_MS if running else HDC_CHECK_IDLE_MS)
+            if not running and not self._closing:
+                self._trigger_hdc_check(manual=False)
 
     def _start(self, mode: str = "loop") -> None:
         if self.worker and self.worker.is_alive():
@@ -431,7 +748,7 @@ class MainWindow(QMainWindow):
         signals.log.connect(self._append_log)
         signals.status.connect(self._set_status)
         signals.finished.connect(self._on_finished)
-        self.engine = AutomationEngine(cfg, log=signals.log.emit, on_status=signals.status.emit)
+        self.engine = AutomationEngine(cfg.copy(), log=signals.log.emit, on_status=signals.status.emit)
         self.engine.unlocked_count = int(self.spin_unlocked.value())
         self.worker = Worker(self.engine, signals, mode=mode)
         self._set_running(True)
@@ -446,14 +763,19 @@ class MainWindow(QMainWindow):
         self._set_status("停止中...")
 
     def _on_finished(self, _ok: bool) -> None:
+        if self._closing:
+            return
         self._set_running(False)
 
     def _set_status(self, text: str) -> None:
         self.status_pill.setText(text)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._closing = True
         if self.engine is not None:
             self.engine.stop()
+        if hasattr(self, "_hdc_timer"):
+            self._hdc_timer.stop()
         self._preview_timer.stop()
         event.accept()
 

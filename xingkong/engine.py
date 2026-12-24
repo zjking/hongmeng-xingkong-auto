@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from . import crops
-from .config import Config, LOGS_DIR, STAR_BUNDLE
+from .config import Config, LOGS_DIR, MIN_KEEP_AWAKE_INTERVAL, STAR_BUNDLE
 from .device import HdcDevice, HdcError
 from .vision import Vision, imread
 
@@ -39,6 +39,9 @@ class AutomationEngine:
         self.vision = Vision()
         self.unlocked_count = 20
         self.use_visual = crops.has_mature_template(cfg.crop_name)
+        self._last_keep_awake_mono: float = time.monotonic()
+        self.keep_awake_clicks: int = 0
+        self._wait_slice_seconds: float = 0.25
         self._load_calibration()
 
     # ---------- 基础 ----------
@@ -61,8 +64,68 @@ class AutomationEngine:
             pass
 
     def sleep(self, seconds: float) -> bool:
-        """可中断睡眠；返回 True 表示收到停止信号。"""
-        return self.stop_event.wait(max(0.0, seconds))
+        """分段可中断睡眠（每段 <=0.5s）；返回 True 表示收到停止信号。"""
+        duration = max(0.0, float(seconds))
+        if duration <= 0.0:
+            return self.stop_event.is_set()
+        deadline = time.monotonic() + duration
+        slice_sec = max(0.05, min(0.5, self._wait_slice_seconds))
+        while not self.stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            if self.stop_event.wait(min(slice_sec, remaining)):
+                return True
+        return True
+
+    def mark_user_activity(self) -> None:
+        """记录最近一次真实触控交互时间（单调时钟）。"""
+        self._last_keep_awake_mono = time.monotonic()
+
+    def _keep_awake_tap(self) -> bool:
+        """防休眠保活：点击安全天空点并做好单次 HDC 容错与日志记录。"""
+        x, y = self.cfg.background_point
+        interval = max(MIN_KEEP_AWAKE_INTERVAL, int(self.cfg.keep_awake_interval))
+        try:
+            self.device.click(x, y)
+            self.keep_awake_clicks += 1
+            self._last_keep_awake_mono = time.monotonic()
+            self._log(
+                f"防休眠保活：点击安全天空点 ({x}, {y})（第 {self.keep_awake_clicks} 次，间隔 {interval} 秒）"
+            )
+            return True
+        except HdcError as exc:
+            self._last_keep_awake_mono = time.monotonic()
+            self._log(f"防休眠保活点击失败（已容错跳过，将在下周期重试）：{exc}")
+            return False
+        except Exception as exc:
+            self._last_keep_awake_mono = time.monotonic()
+            self._log(f"防休眠保活点击异常（已容错跳过，将在下周期重试）：{type(exc).__name__}: {exc}")
+            return False
+
+    def wait_with_keep_awake(self, seconds: float) -> bool:
+        """在等待期间分段 sleep，并按防休眠间隔定时点击安全天空点；返回 True 表示收到停止信号。"""
+        duration = max(0.0, float(seconds))
+        if duration <= 0.0:
+            return self.stop_event.is_set()
+        deadline = time.monotonic() + duration
+        slice_sec = max(0.05, min(0.5, self._wait_slice_seconds))
+        while not self.stop_event.is_set():
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0.0:
+                return False
+            step = min(slice_sec, remaining)
+            if self.cfg.keep_awake_enabled:
+                interval = max(MIN_KEEP_AWAKE_INTERVAL, int(self.cfg.keep_awake_interval))
+                due_in = interval - (now - self._last_keep_awake_mono)
+                if due_in <= 0.0:
+                    self._keep_awake_tap()
+                    continue
+                step = min(step, due_in)
+            if self.stop_event.wait(max(0.01, step)):
+                return True
+        return True
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -121,6 +184,7 @@ class AutomationEngine:
     def _tap_background(self) -> None:
         x, y = self.cfg.background_point
         self.device.click(x, y)
+        self.mark_user_activity()
 
     def _dismiss_overlay(self) -> None:
         for _ in range(3):
@@ -554,22 +618,39 @@ class AutomationEngine:
             return
 
         self.use_visual = crops.has_mature_template(self.cfg.crop_name)
+        self.keep_awake_clicks = 0
+        self.mark_user_activity()
         next_check = 0.0
         waiting_since: float | None = None
+        allow_keep_awake = False
+        keep_awake_desc = (
+            f"开启（每 {self.cfg.keep_awake_interval} 秒点击安全天空点 {self.cfg.background_point}）"
+            if self.cfg.keep_awake_enabled
+            else "关闭"
+        )
         self._status("运行中")
         self._log(
             f"自动循环启动：{self.cfg.crop_name}，成熟 {self.cfg.maturity_seconds} 秒，"
             f"识别方式：{'视觉模板' if self.use_visual else '点地块探测'}，"
-            f"点击间隔 {self.cfg.click_interval_ms} ms，已解锁地块 {self.unlocked_count} 块"
+            f"点击间隔 {self.cfg.click_interval_ms} ms，已解锁地块 {self.unlocked_count} 块，"
+            f"防休眠保活：{keep_awake_desc}"
         )
         while not self.stop_event.is_set():
-            now = time.time()
+            now = time.monotonic()
             if now < next_check:
-                self.sleep(min(next_check - now, 1.0))
+                interrupted = (
+                    self.wait_with_keep_awake(next_check - now)
+                    if allow_keep_awake
+                    else self.sleep(next_check - now)
+                )
+                if interrupted:
+                    break
                 continue
+            allow_keep_awake = False
             try:
                 if not self.ensure_garden():
-                    next_check = time.time() + 5
+                    allow_keep_awake = False
+                    next_check = time.monotonic() + 5
                     continue
                 img, state, _ = self.screenshot_state()
                 if not state["clean"]:
@@ -577,7 +658,8 @@ class AutomationEngine:
                     img, state, _ = self.screenshot_state()
                 if not state["clean"]:
                     self._log("花园画面未处于可操作状态，稍后重试")
-                    next_check = time.time() + 5
+                    allow_keep_awake = False
+                    next_check = time.monotonic() + 5
                     continue
 
                 if self.use_visual:
@@ -586,24 +668,32 @@ class AutomationEngine:
                         waiting_since = None
                         self._log(f"检测到 {len(flowers)} 朵成熟{self.cfg.crop_name}")
                         if not self.harvest_all(img, flowers):
+                            self.mark_user_activity()
                             if self.stop_event.is_set():
                                 break
-                            next_check = time.time() + max(8, self.cfg.check_interval)
+                            allow_keep_awake = False
+                            next_check = time.monotonic() + max(8, self.cfg.check_interval)
                             continue
+                        self.mark_user_activity()
                         if self._after_harvest_plant():
-                            waiting_since = time.time()
+                            self.mark_user_activity()
+                            waiting_since = time.monotonic()
+                            allow_keep_awake = True
                             next_check = waiting_since + self.cfg.maturity_seconds + 2
                         else:
-                            next_check = time.time() + max(8, self.cfg.check_interval)
+                            allow_keep_awake = False
+                            next_check = time.monotonic() + max(8, self.cfg.check_interval)
                         continue
-                    # 视觉路径下：等待期内不反复探测
+                    # 视觉路径下：确认处于干净花园的等待期内启用保活
                     if waiting_since is not None and now < waiting_since + self.cfg.maturity_seconds + 90:
-                        next_check = time.time() + self.cfg.check_interval
+                        allow_keep_awake = True
+                        next_check = time.monotonic() + self.cfg.check_interval
                         self._status("等待作物成熟")
                         continue
                 else:
-                    # 非向日葵等无外观模板作物：播种后按成熟时间等待
+                    # 非向日葵等无外观模板作物：确认处于干净花园后按成熟时间等待并启用保活
                     if waiting_since is not None and now < waiting_since + self.cfg.maturity_seconds:
+                        allow_keep_awake = True
                         next_check = waiting_since + self.cfg.maturity_seconds + 2
                         self._status("等待作物成熟")
                         continue
@@ -611,6 +701,7 @@ class AutomationEngine:
                 # 到了检查时间或刚启动：点地块探测成熟/空地/生长中
                 self._status("探查花园状态")
                 probe = self.probe_state()
+                self.mark_user_activity()
                 self._log(f"花园探测结果：{probe}")
                 if probe == "mature":
                     waiting_since = None
@@ -621,21 +712,35 @@ class AutomationEngine:
                         if st2["clean"]:
                             fl = self.vision.find_mature_flowers(img2)
                             ok = bool(fl) and self.harvest_all(img2, fl)
+                    self.mark_user_activity()
                     if ok and self._after_harvest_plant():
-                        waiting_since = time.time()
+                        self.mark_user_activity()
+                        waiting_since = time.monotonic()
+                        allow_keep_awake = True
                         next_check = waiting_since + self.cfg.maturity_seconds + 2
                     else:
-                        next_check = time.time() + max(8, self.cfg.check_interval)
+                        allow_keep_awake = False
+                        next_check = time.monotonic() + max(8, self.cfg.check_interval)
                 elif probe == "empty":
                     if self.plant_all():
-                        waiting_since = time.time()
+                        self.mark_user_activity()
+                        waiting_since = time.monotonic()
+                        allow_keep_awake = True
                         next_check = waiting_since + self.cfg.maturity_seconds + 2
                     else:
-                        next_check = time.time() + max(8, self.cfg.check_interval)
+                        allow_keep_awake = False
+                        next_check = time.monotonic() + max(8, self.cfg.check_interval)
+                elif probe == "growing":
+                    # 确认处于干净花园且作物生长中：等待成熟期间启用保活
+                    waiting_since = waiting_since or time.monotonic()
+                    allow_keep_awake = True
+                    next_check = time.monotonic() + self.cfg.check_interval
+                    self._status("等待作物成熟")
                 else:
-                    # growing / unknown：等待后继续检查
-                    waiting_since = waiting_since or time.time()
-                    next_check = time.time() + self.cfg.check_interval
+                    # unknown：状态未明时不盲点，仅纯退避等待后重查
+                    waiting_since = waiting_since or time.monotonic()
+                    allow_keep_awake = False
+                    next_check = time.monotonic() + self.cfg.check_interval
                     self._status("等待作物成熟")
             except HdcError as exc:
                 self._log(f"HDC 错误：{exc}")
@@ -644,10 +749,12 @@ class AutomationEngine:
                     self.connect()
                 except HdcError:
                     pass
-                next_check = time.time() + 5
+                allow_keep_awake = False
+                next_check = time.monotonic() + 5
             except Exception as exc:  # 不让未预期异常打断循环
                 self._log(f"运行异常：{type(exc).__name__}: {exc}")
-                next_check = time.time() + 5
+                allow_keep_awake = False
+                next_check = time.monotonic() + 5
         self._status("已停止")
         self._log("自动循环已停止")
 
