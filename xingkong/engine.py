@@ -1,4 +1,4 @@
-"""自动化引擎：一轮完整的 检测 -> 收获 -> 播种 流程。"""
+"""自动化引擎：分辨率自适应 + 多模板换皮降级 + 分级自愈状态机。"""
 from __future__ import annotations
 
 import logging
@@ -7,12 +7,25 @@ import time
 from pathlib import Path
 
 import cv2
-import numpy as np
+from PIL import Image
 
 from . import crops
-from .config import Config, LOGS_DIR, MIN_KEEP_AWAKE_INTERVAL, STAR_BUNDLE
+from .config import Config, DEFAULT_SCREEN, LOGS_DIR, MIN_KEEP_AWAKE_INTERVAL
 from .device import HdcDevice, HdcError
+from .metrics import BASE_METRICS, ScreenMetrics
+from .profiles import DeviceProfile, device_profile_id
+from .recovery import RecoveryLevel, RecoveryManager
 from .vision import Vision, imread
+
+
+def mask_serial(serial: str | None) -> str:
+    """对设备序列号做日志脱敏，避免持久化日志泄露明文序列号。"""
+    raw = "" if serial is None else str(serial).strip()
+    if not raw:
+        return "未知"
+    if len(raw) <= 6:
+        return "***"
+    return f"{raw[:3]}***{raw[-3:]}"
 
 
 def setup_logger() -> logging.Logger:
@@ -29,20 +42,142 @@ def setup_logger() -> logging.Logger:
 
 
 class AutomationEngine:
-    def __init__(self, cfg: Config, log=None, on_status=None):
+    def __init__(
+        self,
+        cfg: Config,
+        log=None,
+        on_status=None,
+        *,
+        profile: DeviceProfile | None = None,
+        profiles_dir: Path | None = None,
+        profile_path: Path | None = None,
+    ):
         self.cfg = cfg
         self.log = log or (lambda msg: None)
         self.logger = setup_logger()
         self.on_status = on_status or (lambda text: None)
         self.stop_event = threading.Event()
         self.device = HdcDevice(cfg.hdc_path, cfg.device)
-        self.vision = Vision()
+        self.vision = Vision(cfg=cfg)
+        self._profiles_dir = profiles_dir
+        self._profile_path = profile_path
+        self._custom_profile = profile is not None
+        self.profile: DeviceProfile = profile or self._init_profile()
+        self.metrics: ScreenMetrics = self._init_metrics()
+        self.recovery = RecoveryManager(
+            max_failures=cfg.recovery_max_failures,
+            backoff_seconds=cfg.recovery_backoff_seconds,
+        )
         self.unlocked_count = 20
         self.use_visual = crops.has_mature_template(cfg.crop_name)
         self._last_keep_awake_mono: float = time.monotonic()
         self.keep_awake_clicks: int = 0
         self._wait_slice_seconds: float = 0.25
         self._load_calibration()
+
+    def _init_profile(self) -> DeviceProfile:
+        if self._profile_path is not None:
+            prof = DeviceProfile.load(profile_path=self._profile_path)
+        elif self.cfg.profile_id:
+            prof = DeviceProfile.load(
+                self.cfg.profile_id,
+                profiles_dir=self._profiles_dir,
+                is_profile_id=True,
+            )
+        else:
+            prof = DeviceProfile.load(
+                self.cfg.device,
+                profiles_dir=self._profiles_dir,
+                is_profile_id=False,
+            )
+        # 若调用方在 Config 中显式指定了非默认 background_point 且档案未单独校准，则同步到档案
+        self._sync_cfg_background_point(prof)
+        return prof
+
+    def _sync_cfg_background_point(self, prof: DeviceProfile) -> None:
+        if "background_point" not in prof.calibrated_keys and self.cfg.background_point != (1000, 700):
+            prof.set_point_from_px(
+                "background_point",
+                self.cfg.background_point[0],
+                self.cfg.background_point[1],
+                BASE_METRICS,
+                mark_calibrated=False,
+            )
+
+    def _init_metrics(self) -> ScreenMetrics:
+        try:
+            if self.cfg.screen_size != DEFAULT_SCREEN:
+                return ScreenMetrics(*self.cfg.screen_size)
+            return self.profile.metrics()
+        except ValueError:
+            return ScreenMetrics(*DEFAULT_SCREEN)
+
+    # ---------- 坐标与分辨率自适应 ----------
+    def refresh_metrics_from_image(self, path_or_img) -> ScreenMetrics:
+        """运行期直接从截图 PIL.Image.size 刷新当前屏幕尺寸（零额外 HDC 成本）。"""
+        width = height = 0
+        if isinstance(path_or_img, (str, Path)):
+            try:
+                with Image.open(path_or_img) as pil_img:
+                    width, height = pil_img.size
+            except OSError:
+                return self.metrics
+        elif hasattr(path_or_img, "size") and isinstance(path_or_img.size, tuple) and len(path_or_img.size) == 2:
+            width, height = path_or_img.size
+        elif hasattr(path_or_img, "shape") and len(path_or_img.shape) >= 2:
+            height, width = int(path_or_img.shape[0]), int(path_or_img.shape[1])
+        else:
+            return self.metrics
+
+        if width <= 0 or height <= 0:
+            return self.metrics
+        if width != self.metrics.width or height != self.metrics.height:
+            old = self.metrics.size
+            self.metrics = ScreenMetrics(width, height)
+            self.cfg.screen_size = self.metrics.size
+            self.profile.update_screen_size(width, height)
+            self._log(f"屏幕分辨率已从截图自动刷新：{old[0]}×{old[1]} -> {width}×{height}（缩放因子 {self.metrics.scale:.3f}）")
+        return self.metrics
+
+    def _safe_sky_point(self) -> tuple[int, int]:
+        """解析安全天空点并强制经过胶囊/状态栏/手势避让区校验。"""
+        pt = self.profile.resolve_point("background_point", self.metrics, safe=True)
+        return self.metrics.clamp_safe_point(pt[0], pt[1])
+
+    def _friends_button_point(self, img=None) -> tuple[int, int]:
+        if img is not None:
+            st = self.vision.detect_state(img)
+            if st["garden"] and st["go_center"] is not None:
+                return self.metrics.clamp_point(*st["go_center"])
+        return self.profile.resolve_point("friends_button", self.metrics)
+
+    def _first_visit_point(self) -> tuple[int, int]:
+        return self.profile.resolve_point("first_visit_button", self.metrics)
+
+    def _go_home_point(self, img=None) -> tuple[int, int]:
+        if img is not None:
+            hit = self.vision.find_go_home(img)
+            if hit.found and hit.center is not None:
+                if hit.mode in ("gray", "edge"):
+                    self._log(f"回家按钮命中换皮降级（mode={hit.mode}, score={hit.score:.2f}, tpl={hit.template_name}）")
+                return self.metrics.clamp_point(*hit.center)
+        return self.profile.resolve_point("go_home_button", self.metrics)
+
+    def _friend_card_y(self) -> int:
+        return self.profile.resolve_point("friend_card_point", self.metrics)[1]
+
+    def _friend_card_step(self) -> int:
+        return self.profile.resolve_friend_card_step(self.metrics)
+
+    def _log_fallback_modes(self, state: dict) -> None:
+        for key, label in (
+            ("garden_mode", "好友按钮"),
+            ("basket_mode", "收获篮"),
+            ("seedbar_mode", "种子栏"),
+        ):
+            mode = state.get(key)
+            if mode in ("gray", "edge"):
+                self._log(f"视觉识别降级命中：{label}（mode={mode}）")
 
     # ---------- 基础 ----------
     def _log(self, msg: str) -> None:
@@ -83,8 +218,8 @@ class AutomationEngine:
         self._last_keep_awake_mono = time.monotonic()
 
     def _keep_awake_tap(self) -> bool:
-        """防休眠保活：点击安全天空点并做好单次 HDC 容错与日志记录。"""
-        x, y = self.cfg.background_point
+        """防休眠保活：点击经安全区校验的天空点并做好单次 HDC 容错与日志记录。"""
+        x, y = self._safe_sky_point()
         interval = max(MIN_KEEP_AWAKE_INTERVAL, int(self.cfg.keep_awake_interval))
         try:
             self.device.click(x, y)
@@ -139,19 +274,45 @@ class AutomationEngine:
                 self.cfg.save()
             except OSError:
                 pass
-        self._log(f"HDC 已连接：{target}")
+        # 按设备脱敏哈希加载档案（若未显式指定自定义档案）
+        if not self._custom_profile and self._profile_path is None and not self.cfg.profile_id:
+            self.profile = DeviceProfile.load(target, profiles_dir=self._profiles_dir, is_profile_id=False)
+            self._sync_cfg_background_point(self.profile)
+        # 启动预检一次分辨率（运行期由截图直接刷新，不重复调用 HDC 查分辨率）
+        size_info = self.device.get_screen_size(
+            verified_serial=target,
+            fallback=self.profile.metrics().size,
+        )
+        self.metrics = ScreenMetrics(size_info.width, size_info.height)
+        self.cfg.screen_size = self.metrics.size
+        self.profile.update_screen_size(size_info.width, size_info.height)
+        pid = self.profile.profile_id or device_profile_id(target)
+        self._log(
+            f"HDC 已连接（档案：{pid}，设备：{mask_serial(target)}，屏幕：{self.metrics.width}×{self.metrics.height}，来源：{size_info.source or 'fallback'}）"
+        )
         return target
 
     def screenshot_state(self):
         path = self.device.screenshot("now")
+        self.refresh_metrics_from_image(path)
         img = imread(path)
+        self.refresh_metrics_from_image(img)
         state = self.vision.detect_state(img)
+        self._log_fallback_modes(state)
         return img, state, path
 
-    # ---------- 页面准备 ----------
+    def _capture_image(self, name: str = "friend"):
+        path = self.device.screenshot(name)
+        self.refresh_metrics_from_image(path)
+        img = imread(path)
+        self.refresh_metrics_from_image(img)
+        return img
+
+    # ---------- 页面准备（接入自愈状态机 L0-L4） ----------
     def ensure_garden(self) -> bool:
-        """确保手机停在干净的花园主页（无弹层）。"""
-        for attempt in range(6):
+        """确保手机停在干净的花园主页（无弹层），连续异常时走 L0-L4 分级自愈。"""
+        max_attempts = max(4, self.recovery.max_failures + 1)
+        for _attempt in range(max_attempts):
             if self.stop_event.is_set():
                 return False
             img, state, _ = self.screenshot_state()
@@ -161,35 +322,40 @@ class AutomationEngine:
                 self.sleep(0.8)
                 continue
             if state["garden"]:
+                self.recovery.record_success()
                 return True
-            # 可能是被弹层压暗的页面，或其它页面
-            if state["go_score"] >= 0.52:
-                self._log("页面疑似有遮挡/弹层，点击空白处关闭")
-                self._tap_background()
-                self.sleep(0.8)
-                continue
-            if self.cfg.auto_launch and attempt in (0, 3):
-                self._log("鸿蒙星空不在前台，尝试拉起")
-                try:
-                    self.device.start_star()
-                except HdcError as exc:
-                    self._log(f"拉起失败：{exc}")
-                self.sleep(2.5)
-                continue
-            self._log("当前不在鸿蒙星空花园页面，请解锁手机并停留在自己的花园")
-            self.sleep(2.0)
+
+            # 非花园且非已知种子栏/收获篮弹层：统一交由 L0-L4 分级自愈状态机处理，绝不绕过或饿死自愈
+            rec = self.recovery.recover(
+                img_bgr=img,
+                device=self.device,
+                vision=self.vision,
+                metrics=self.metrics,
+                safe_point=self._safe_sky_point(),
+                auto_launch=self.cfg.auto_launch,
+                sleep_fn=self.sleep,
+                log_fn=self._log,
+            )
+            if rec.should_abort_round:
+                self._status("连续失败，安全退避中（需人工检查）")
+                return False
+            if self.stop_event.is_set():
+                return False
         img, state, _ = self.screenshot_state()
-        return bool(state["garden"])
+        if state["garden"]:
+            self.recovery.record_success()
+            return True
+        return False
 
     def _tap_background(self) -> None:
-        x, y = self.cfg.background_point
+        x, y = self._safe_sky_point()
         self.device.click(x, y)
         self.mark_user_activity()
 
     def _dismiss_overlay(self) -> None:
         for _ in range(3):
             try:
-                img, state, _ = self.screenshot_state()
+                _img, state, _ = self.screenshot_state()
             except HdcError:
                 return
             if not (state["seedbar"] or state["basket"]) and state["garden"]:
@@ -199,18 +365,18 @@ class AutomationEngine:
 
     # ---------- 收获 ----------
     def _click_basket_until_closed(self) -> int:
-        """不断点击底部收获篮，直到面板自动关闭（游戏在最后一块收完后面板会关闭）。"""
+        """不断点击底部收获篮，直到面板自动关闭。"""
         clicks = 0
         limit = max(26, self.unlocked_count + 6)
         while clicks < limit and not self.stop_event.is_set():
-            img, state, _ = self.screenshot_state()
+            _img, state, _ = self.screenshot_state()
             if not state["basket"] or state["basket_center"] is None:
                 break
             self.device.click(*state["basket_center"])
             clicks += 1
             self.sleep(max(0.40, self.cfg.click_interval_ms / 1000 - 0.30))
         self.sleep(0.5)
-        img, state, _ = self.screenshot_state()
+        _img, state, _ = self.screenshot_state()
         if state["basket"]:
             self._tap_background()
             self.sleep(0.6)
@@ -221,14 +387,15 @@ class AutomationEngine:
         if not flowers:
             return True
         total = len(flowers)
+        modes = sorted({str(f.get("mode", "color")) for f in flowers})
         self._status(f"发现 {total} 块成熟作物，开始收获")
-        self._log(f"成熟作物 {total} 块：{[ (f['x'], f['y']) for f in flowers][:6]} ...")
+        self._log(f"成熟作物 {total} 块（mode={','.join(modes)}）：{[(f['x'], f['y']) for f in flowers][:6]} ...")
 
         opened = False
         for f in sorted(flowers, key=lambda it: -it["score"])[:4]:
             self.device.click(f["x"], f["y"])
             self.sleep(0.75)
-            img, state, _ = self.screenshot_state()
+            _img, state, _ = self.screenshot_state()
             if state["basket"]:
                 opened = True
                 break
@@ -243,6 +410,7 @@ class AutomationEngine:
         if clicks <= 0:
             self._log("收获篮未能生效（点击 0 次）")
             return False
+        self.recovery.record_success()
         self._status("收获完成")
         self._log(f"收获完成：连点收获篮 {clicks} 次")
         return True
@@ -254,26 +422,38 @@ class AutomationEngine:
             return []
         gx, gy = g
         h, w = img.shape[:2]
-        raw = [
-            (gx, gy),
-            (gx - 45, gy - 18),
-            (gx + 45, gy + 18),
-            (gx - 80, gy + 40),
-            (gx + 80, gy - 40),
-            (gx, gy - 45),
-            (gx, gy + 45),
+        m = ScreenMetrics(w, h)
+        s = m.scale
+        offsets = [
+            (0, 0),
+            (-45, -18),
+            (45, 18),
+            (-80, 40),
+            (80, -40),
+            (0, -45),
+            (0, 45),
         ]
-        return [(x, y) for x, y in raw if 20 < x < w - 20 and 20 < y < h - 20]
+        margin = max(12, int(round(20 * s)))
+        pts: list[tuple[int, int]] = []
+        for dx, dy in offsets:
+            px = int(round(gx + dx * s))
+            py = int(round(gy + dy * s))
+            if margin < px < w - margin and m.top_safe_y < py < m.bottom_safe_y - margin:
+                pts.append((px, py))
+        return pts
 
     @staticmethod
     def _local_changed(before, after, x: int, y: int) -> bool:
         h, w = before.shape[:2]
-        x0, x1 = max(0, x - 420), min(w, x + 420)
-        y0, y1 = max(0, y - 480), min(h, y + 180)
+        m = ScreenMetrics(w, h)
+        s = m.scale
+        x0, x1 = max(0, int(round(x - 420 * s))), min(w, int(round(x + 420 * s)))
+        y0, y1 = max(0, int(round(y - 480 * s))), min(h, int(round(y + 180 * s)))
         if x1 <= x0 or y1 <= y0:
             return False
         diff = cv2.absdiff(before[y0:y1, x0:x1], after[y0:y1, x0:x1]).max(axis=2)
-        return int((diff > 45).sum()) > 2500
+        min_pixels = max(300, int(round(2500 * s * m.height_scale)))
+        return int((diff > 45).sum()) > min_pixels
 
     def probe_state(self) -> str:
         """点击一块地看游戏反应：basket=成熟，seedbar=空地，其它弹层=生长中。"""
@@ -289,17 +469,18 @@ class AutomationEngine:
             if st["basket"]:
                 self._tap_background()
                 self.sleep(0.55)
+                self.recovery.record_success()
                 return "mature"
             if st["seedbar"]:
                 self._tap_background()
                 self.sleep(0.55)
+                self.recovery.record_success()
                 return "empty"
             if self._local_changed(img, img2, x, y):
-                # 打开了倒计时/其它弹层，点空白关闭
                 self._tap_background()
                 self.sleep(0.55)
+                self.recovery.record_success()
                 return "growing"
-            # 画面没变化：可能点到了空地外的缝隙，换下一个候选点
         return "unknown"
 
     def harvest_generic(self) -> bool:
@@ -330,13 +511,14 @@ class AutomationEngine:
         if clicks <= 0:
             self._log("通用收获：收获篮未能生效（点击 0 次）")
             return False
+        self.recovery.record_success()
         self._status("收获完成")
         self._log(f"通用收获完成：连点收获篮 {clicks} 次")
         return True
 
     # ---------- 播种 ----------
     def plant_all(self) -> bool:
-        """点击空地打开种子栏，连点向日葵图标完成播种。"""
+        """点击空地打开种子栏，连点目标作物图标完成播种。"""
         self._dismiss_overlay()
         img, state, _ = self.screenshot_state()
         if not state["garden"]:
@@ -349,21 +531,14 @@ class AutomationEngine:
         if guess is None:
             self._log("无法定位空地（未找到土壤区域）")
             return False
-        # 打开种子栏：用土壤质心，必要时在附近微调
         opened = False
         gx, gy = guess
-        candidates = [
-            (gx, gy),
-            (gx - 45, gy),
-            (gx + 45, gy),
-            (gx, gy - 30),
-            (gx, gy + 30),
-            (gx - 90, gy - 30),
-            (gx + 90, gy + 30),
-        ]
-        for cx, cy in candidates:
+        s = self.metrics.scale
+        offsets = [(0, 0), (-45, 0), (45, 0), (0, -30), (0, 30), (-90, -30), (90, 30)]
+        for dx, dy in offsets:
             if self.stop_event.is_set():
                 return False
+            cx, cy = self.metrics.clamp_point(gx + dx * s, gy + dy * s)
             self.device.click(cx, cy)
             self.sleep(0.75)
             img, state, _ = self.screenshot_state()
@@ -386,13 +561,15 @@ class AutomationEngine:
             self._log(
                 f"种子栏中暂未找到「{self.cfg.crop_name}」图标（匹配度 {seed_score:.2f}），尝试滑动种子栏"
             )
-            y = int(img.shape[0] * 0.877)
+            seed_hint_y = self.profile.resolve_point("seed_icon_hint", self.metrics)[1]
+            sx_right = int(round(self.metrics.width * 0.74))
+            sx_left = int(round(self.metrics.width * 0.36))
             for direction in (-1, 1):
                 for _ in range(4):
                     if direction < 0:
-                        self.device.swipe(980, y, 480, y, 900)
+                        self.device.swipe(sx_right, seed_hint_y, sx_left, seed_hint_y, 900)
                     else:
-                        self.device.swipe(480, y, 980, y, 900)
+                        self.device.swipe(sx_left, seed_hint_y, sx_right, seed_hint_y, 900)
                     self.sleep(0.6)
                     img, state, _ = self.screenshot_state()
                     seed_xy, seed_score = self.vision.find_seed_icon(img, self.cfg.crop_name)
@@ -421,8 +598,9 @@ class AutomationEngine:
                 return False
         self.sleep(1.2)
         self._dismiss_overlay()
-        img, state, _ = self.screenshot_state()
+        _img, state, _ = self.screenshot_state()
         if state["garden"]:
+            self.recovery.record_success()
             self._status("播种完成，等待成熟")
             self._log("播种完成")
             return True
@@ -431,13 +609,15 @@ class AutomationEngine:
 
     # ---------- 好友花园采集 ----------
     def _panel_open(self, tries: int = 2):
-        """检测大剪刀面板：返回 (是否打开, 按钮中心, 截图)。连续低分才判关闭，避免动画误判。"""
+        """检测大剪刀面板：返回 (是否打开, 按钮中心, 截图)。"""
         img = None
         for i in range(max(1, tries)):
-            img = imread(self.device.screenshot("friend"))
-            score, center = self.vision.detect_big_scissors(img)
-            if score >= 0.75 and center is not None:
-                return True, center, img
+            img = self._capture_image("friend")
+            res = self.vision.match_big_scissors(img)
+            if res.found and res.center is not None:
+                if res.mode in ("gray", "edge"):
+                    self._log(f"大剪刀命中换皮降级（mode={res.mode}, score={res.score:.2f}）")
+                return True, res.center, img
             if i + 1 < tries:
                 self.sleep(0.45)
         return False, None, img
@@ -449,7 +629,7 @@ class AutomationEngine:
         if opened:
             self._tap_background()
             self.sleep(0.6)
-            img = imread(self.device.screenshot("friend"))
+            img = self._capture_image("friend")
         state = self.vision.detect_state(img)
         if not self.vision.is_friend_garden(img, state):
             self._log("当前不在好友花园，无法采集")
@@ -481,16 +661,15 @@ class AutomationEngine:
             clicks = 0
             self._log(f"逐次点击大剪刀 @ {bcenter}（面板消失即停）")
             while clicks < 26 and not self.stop_event.is_set():
-                img_now = imread(self.device.screenshot("friend"))
-                bscore_now, bcenter_now = self.vision.detect_big_scissors(img_now)
-                if bscore_now < 0.75 or bcenter_now is None:
-                    # 收花动画可能让面板短暂消失，再取一张确认
+                img_now = self._capture_image("friend")
+                res_now = self.vision.match_big_scissors(img_now)
+                if not res_now.found or res_now.center is None:
                     self.sleep(0.5)
-                    img_now = imread(self.device.screenshot("friend"))
-                    bscore_now, bcenter_now = self.vision.detect_big_scissors(img_now)
-                    if bscore_now < 0.75 or bcenter_now is None:
+                    img_now = self._capture_image("friend")
+                    res_now = self.vision.match_big_scissors(img_now)
+                    if not res_now.found or res_now.center is None:
                         break
-                self.device.click(*bcenter_now)
+                self.device.click(*res_now.center)
                 clicks += 1
                 self.sleep(0.55)
             total += clicks
@@ -500,7 +679,7 @@ class AutomationEngine:
             if opened:
                 self._tap_background()
                 self.sleep(0.7)
-                img = imread(self.device.screenshot("friend"))
+                img = self._capture_image("friend")
             left = self.vision.find_friend_markers(img)
             self._log(f"本轮后剩余剪刀标记 {len(left)} 个")
             if not left or clicks == 0:
@@ -514,32 +693,40 @@ class AutomationEngine:
         return total
 
     def switch_next_friend(self) -> bool:
-        """切换到好友花园底部卡片条中的下一位好友。"""
+        """切换到好友花园底部卡片条中的下一位好友（分辨率自适应）。"""
         self._tap_background()
         self.sleep(0.5)
-        img = imread(self.device.screenshot("friend"))
+        img = self._capture_image("friend")
         active = self.vision.detect_active_card_center(img)
         if active is None:
             self._tap_background()
             self.sleep(0.5)
-            img = imread(self.device.screenshot("friend"))
+            img = self._capture_image("friend")
             active = self.vision.detect_active_card_center(img)
         if active is None:
             return False
-        next_x = active + self.cfg.friend_card_step
-        if next_x > 1180:
+
+        card_y = self._friend_card_y()
+        card_step = self._friend_card_step()
+        max_visible_x = int(round(self.metrics.width * 0.894))
+        clamp_max_x = int(round(self.metrics.width * 0.917))
+
+        next_x = active + card_step
+        if next_x > max_visible_x:
             self._log("滑动底部好友卡片条，寻找下一位好友")
-            self.device.swipe(1080, self.cfg.friend_card_y, 760, self.cfg.friend_card_y, 900)
+            swipe_x1 = int(round(self.metrics.width * 0.818))
+            swipe_x2 = int(round(self.metrics.width * 0.576))
+            self.device.swipe(swipe_x1, card_y, swipe_x2, card_y, 900)
             self.sleep(0.9)
-            img = imread(self.device.screenshot("friend"))
+            img = self._capture_image("friend")
             active = self.vision.detect_active_card_center(img)
             if active is None:
                 return False
-            next_x = min(1210, active + self.cfg.friend_card_step)
+            next_x = min(clamp_max_x, active + card_step)
         self._log(f"切换下一位好友：当前卡片中心 x={active}，点击 x={next_x}")
-        self.device.click(int(next_x), self.cfg.friend_card_y)
+        self.device.click(int(next_x), int(card_y))
         self.sleep(2.2)
-        img = imread(self.device.screenshot("friend"))
+        img = self._capture_image("friend")
         new_active = self.vision.detect_active_card_center(img)
         if new_active is None:
             return False
@@ -547,18 +734,19 @@ class AutomationEngine:
         return True
 
     def ensure_friend_garden(self) -> bool:
-        img = imread(self.device.screenshot("friend"))
+        img = self._capture_image("friend")
         state = self.vision.detect_state(img)
         if self.vision.is_friend_garden(img, state):
             return True
         if not self.ensure_garden():
             return False
+        img = self._capture_image("friend")
         self._log("从本家花园进入好友列表，拜访第一位好友")
-        self.device.click(*self.cfg.friends_button)
+        self.device.click(*self._friends_button_point(img))
         self.sleep(1.3)
-        self.device.click(*self.cfg.first_visit_button)
+        self.device.click(*self._first_visit_point())
         self.sleep(2.6)
-        img = imread(self.device.screenshot("friend"))
+        img = self._capture_image("friend")
         state = self.vision.detect_state(img)
         return self.vision.is_friend_garden(img, state)
 
@@ -583,14 +771,15 @@ class AutomationEngine:
                 break
             self.sleep(1.2)
         try:
-            opened, _, _ = self._panel_open(1)
+            opened, _, img = self._panel_open(1)
             if opened:
                 self._tap_background()
                 self.sleep(0.6)
+                img = self._capture_image("friend")
             for _ in range(3):
-                self.device.click(*self.cfg.go_home_button)
+                self.device.click(*self._go_home_point(img))
                 self.sleep(1.5)
-                img = imread(self.device.screenshot("friend"))
+                img = self._capture_image("friend")
                 st = self.vision.detect_state(img)
                 if st["garden"]:
                     break
@@ -602,13 +791,12 @@ class AutomationEngine:
 
     # ---------- 主循环 ----------
     def _after_harvest_plant(self) -> bool:
-        """收获或空地确认后：清理页面并执行播种，返回是否成功。"""
         if not self.ensure_garden():
             return False
         return self.plant_all()
 
     def run_forever(self) -> None:
-        """自动种植主循环：收获成熟 -> 播种 -> 等待成熟，循环往复。"""
+        """自动种植主循环：收获成熟 -> 播种 -> 等待成熟，严守 M1 保活守卫与 L4 安全退避。"""
         self.stop_event.clear()
         try:
             self.connect()
@@ -619,12 +807,14 @@ class AutomationEngine:
 
         self.use_visual = crops.has_mature_template(self.cfg.crop_name)
         self.keep_awake_clicks = 0
+        self.recovery.reset()
         self.mark_user_activity()
         next_check = 0.0
         waiting_since: float | None = None
         allow_keep_awake = False
+        safe_pt = self._safe_sky_point()
         keep_awake_desc = (
-            f"开启（每 {self.cfg.keep_awake_interval} 秒点击安全天空点 {self.cfg.background_point}）"
+            f"开启（每 {self.cfg.keep_awake_interval} 秒点击安全天空点 {safe_pt}）"
             if self.cfg.keep_awake_enabled
             else "关闭"
         )
@@ -632,6 +822,7 @@ class AutomationEngine:
         self._log(
             f"自动循环启动：{self.cfg.crop_name}，成熟 {self.cfg.maturity_seconds} 秒，"
             f"识别方式：{'视觉模板' if self.use_visual else '点地块探测'}，"
+            f"屏幕：{self.metrics.width}×{self.metrics.height}，档案：{self.profile.profile_id}，"
             f"点击间隔 {self.cfg.click_interval_ms} ms，已解锁地块 {self.unlocked_count} 块，"
             f"防休眠保活：{keep_awake_desc}"
         )
@@ -640,7 +831,7 @@ class AutomationEngine:
             if now < next_check:
                 interrupted = (
                     self.wait_with_keep_awake(next_check - now)
-                    if allow_keep_awake
+                    if allow_keep_awake and not self.recovery.in_l4_backoff
                     else self.sleep(next_check - now)
                 )
                 if interrupted:
@@ -650,7 +841,11 @@ class AutomationEngine:
             try:
                 if not self.ensure_garden():
                     allow_keep_awake = False
-                    next_check = time.monotonic() + 5
+                    if self.recovery.last_level == RecoveryLevel.L4:
+                        backoff = float(self.recovery.backoff_seconds)
+                        next_check = time.monotonic() + backoff
+                    else:
+                        next_check = time.monotonic() + 5
                     continue
                 img, state, _ = self.screenshot_state()
                 if not state["clean"]:
@@ -661,6 +856,7 @@ class AutomationEngine:
                     allow_keep_awake = False
                     next_check = time.monotonic() + 5
                     continue
+                self.recovery.record_success()
 
                 if self.use_visual:
                     flowers = self.vision.find_mature_flowers(img)
@@ -684,21 +880,18 @@ class AutomationEngine:
                             allow_keep_awake = False
                             next_check = time.monotonic() + max(8, self.cfg.check_interval)
                         continue
-                    # 视觉路径下：确认处于干净花园的等待期内启用保活
                     if waiting_since is not None and now < waiting_since + self.cfg.maturity_seconds + 90:
                         allow_keep_awake = True
                         next_check = time.monotonic() + self.cfg.check_interval
                         self._status("等待作物成熟")
                         continue
                 else:
-                    # 非向日葵等无外观模板作物：确认处于干净花园后按成熟时间等待并启用保活
                     if waiting_since is not None and now < waiting_since + self.cfg.maturity_seconds:
                         allow_keep_awake = True
                         next_check = waiting_since + self.cfg.maturity_seconds + 2
                         self._status("等待作物成熟")
                         continue
 
-                # 到了检查时间或刚启动：点地块探测成熟/空地/生长中
                 self._status("探查花园状态")
                 probe = self.probe_state()
                 self.mark_user_activity()
@@ -707,7 +900,6 @@ class AutomationEngine:
                     waiting_since = None
                     ok = self.harvest_generic()
                     if not ok and self.use_visual:
-                        # 兜底：视觉模板再试一次
                         img2, st2, _ = self.screenshot_state()
                         if st2["clean"]:
                             fl = self.vision.find_mature_flowers(img2)
@@ -731,13 +923,11 @@ class AutomationEngine:
                         allow_keep_awake = False
                         next_check = time.monotonic() + max(8, self.cfg.check_interval)
                 elif probe == "growing":
-                    # 确认处于干净花园且作物生长中：等待成熟期间启用保活
                     waiting_since = waiting_since or time.monotonic()
                     allow_keep_awake = True
                     next_check = time.monotonic() + self.cfg.check_interval
                     self._status("等待作物成熟")
                 else:
-                    # unknown：状态未明时不盲点，仅纯退避等待后重查
                     waiting_since = waiting_since or time.monotonic()
                     allow_keep_awake = False
                     next_check = time.monotonic() + self.cfg.check_interval
@@ -751,7 +941,7 @@ class AutomationEngine:
                     pass
                 allow_keep_awake = False
                 next_check = time.monotonic() + 5
-            except Exception as exc:  # 不让未预期异常打断循环
+            except Exception as exc:
                 self._log(f"运行异常：{type(exc).__name__}: {exc}")
                 allow_keep_awake = False
                 next_check = time.monotonic() + 5

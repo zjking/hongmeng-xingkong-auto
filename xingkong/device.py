@@ -1,6 +1,7 @@
 """HDC 设备与截图/点击封装。"""
 from __future__ import annotations
 
+import math
 import re
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from .config import (
     DEFAULT_KEEP_AWAKE_INTERVAL,
+    DEFAULT_SCREEN,
     MAX_KEEP_AWAKE_INTERVAL,
     MIN_KEEP_AWAKE_INTERVAL,
     SHOTS_DIR,
@@ -19,6 +21,22 @@ from .config import (
 
 NEVER_SLEEP_RECOMMENDED_INTERVAL = 300
 NEVER_SLEEP_THRESHOLD_SECONDS = 86400  # >= 24 小时视为常亮/永不休眠
+
+_RS_RENDER_RES_RE = re.compile(r"render\s+resolution\s*=\s*(\d+)\s*x\s*(\d+)", re.IGNORECASE)
+_RS_PHYSICAL_RES_RE = re.compile(r"physical\s+resolution\s*=\s*(\d+)\s*x\s*(\d+)", re.IGNORECASE)
+_RS_ACTIVE_MODE_RE = re.compile(r"activeMode\s*:\s*(\d+)\s*x\s*(\d+)", re.IGNORECASE)
+_DMS_DISPLAY_INFO_RE = re.compile(
+    r"\[DISPLAY\s+INFO\].*?Width\s*:\s*(\d+).*?Height\s*:\s*(\d+)",
+    re.IGNORECASE | re.DOTALL,
+)
+_DMS_BOUNDS_RE = re.compile(
+    r"(?:Phy)?Bounds<L,T,W,H>\s*:\s*-?\d+\s*,\s*-?\d+\s*,\s*(\d+)\s*,\s*(\d+)",
+    re.IGNORECASE,
+)
+_DMS_ACTIVE_MODES_RE = re.compile(
+    r"activeModes<id,\s*W,\s*H,\s*RS>\s*:\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)\s*,",
+    re.IGNORECASE,
+)
 
 _SCREEN_OFF_RE = re.compile(
     r"ScreenOffTime\s*:\s*Timeout\s*=\s*(-?\d+)\s*(ms|s)?\b",
@@ -81,6 +99,121 @@ class SleepTimeoutInfo:
     raw_value: str = ""
     power_state: str = ""
     message: str = ""
+
+
+@dataclass
+class ScreenSizeInfo:
+    ok: bool
+    width: int = DEFAULT_SCREEN[0]
+    height: int = DEFAULT_SCREEN[1]
+    source: str = ""
+    raw_value: str = ""
+    message: str = ""
+
+
+def _valid_screen_dims(w: int, h: int) -> bool:
+    return 100 <= w <= 16384 and 100 <= h <= 16384
+
+
+def _coerce_fallback_screen(fallback: object) -> tuple[int, int]:
+    """安全校验 fallback 屏幕尺寸，拒绝 bool/NaN/Inf/非正/非二元组并回退默认尺寸。"""
+    if not isinstance(fallback, (tuple, list)) or len(fallback) != 2:
+        return DEFAULT_SCREEN
+    fw, fh = fallback
+    if isinstance(fw, bool) or isinstance(fh, bool) or fw is None or fh is None:
+        return DEFAULT_SCREEN
+    try:
+        nw, nh = float(fw), float(fh)
+        if not (math.isfinite(nw) and math.isfinite(nh)):
+            return DEFAULT_SCREEN
+        iw, ih = int(round(nw)), int(round(nh))
+    except (ValueError, TypeError, OverflowError):
+        return DEFAULT_SCREEN
+    if not _valid_screen_dims(iw, ih):
+        return DEFAULT_SCREEN
+    return (iw, ih)
+
+
+def parse_render_service_screen(
+    output: str,
+    source: str = "hidumper -s RenderService -a screen",
+    fallback: tuple[int, int] = DEFAULT_SCREEN,
+) -> ScreenSizeInfo:
+    """解析 `hidumper -s RenderService -a screen` 输出中的屏幕分辨率。"""
+    text = output or ""
+    if "[fail]" in text.lower():
+        return ScreenSizeInfo(
+            ok=False,
+            width=fallback[0],
+            height=fallback[1],
+            source=source,
+            message=f"RenderService 返回失败，已回退 {fallback[0]}x{fallback[1]}",
+        )
+    for label, pattern in (
+        ("render", _RS_RENDER_RES_RE),
+        ("physical", _RS_PHYSICAL_RES_RE),
+        ("activeMode", _RS_ACTIVE_MODE_RE),
+    ):
+        m = pattern.search(text)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+            if _valid_screen_dims(w, h):
+                return ScreenSizeInfo(
+                    ok=True,
+                    width=w,
+                    height=h,
+                    source=source,
+                    raw_value=f"{label}={w}x{h}",
+                    message=f"已检测到屏幕分辨率：{w}×{h}（来源：{source}）",
+                )
+    return ScreenSizeInfo(
+        ok=False,
+        width=fallback[0],
+        height=fallback[1],
+        source=source,
+        message=f"未能从 RenderService 输出解析分辨率，已回退 {fallback[0]}x{fallback[1]}",
+    )
+
+
+def parse_display_manager_screen(
+    output: str,
+    source: str = "hidumper -s DisplayManagerService -a -a",
+    fallback: tuple[int, int] = DEFAULT_SCREEN,
+) -> ScreenSizeInfo:
+    """解析 `hidumper -s DisplayManagerService -a -a` 输出中的屏幕分辨率。"""
+    text = output or ""
+    if "[fail]" in text.lower():
+        return ScreenSizeInfo(
+            ok=False,
+            width=fallback[0],
+            height=fallback[1],
+            source=source,
+            message=f"DisplayManagerService 返回失败，已回退 {fallback[0]}x{fallback[1]}",
+        )
+    for label, pattern in (
+        ("DISPLAY_INFO", _DMS_DISPLAY_INFO_RE),
+        ("Bounds", _DMS_BOUNDS_RE),
+        ("activeModes", _DMS_ACTIVE_MODES_RE),
+    ):
+        m = pattern.search(text)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+            if _valid_screen_dims(w, h):
+                return ScreenSizeInfo(
+                    ok=True,
+                    width=w,
+                    height=h,
+                    source=source,
+                    raw_value=f"{label}={w}x{h}",
+                    message=f"已检测到屏幕分辨率：{w}×{h}（来源：{source}）",
+                )
+    return ScreenSizeInfo(
+        ok=False,
+        width=fallback[0],
+        height=fallback[1],
+        source=source,
+        message=f"未能从 DisplayManagerService 输出解析分辨率，已回退 {fallback[0]}x{fallback[1]}",
+    )
 
 
 def normalize_connection_mode(mode: str, serial: str = "") -> str:
@@ -561,6 +694,80 @@ class HdcDevice:
             message=f"读取手机休眠时间失败{reason}，已回退默认 {DEFAULT_KEEP_AWAKE_INTERVAL} 秒",
         )
 
+    def get_screen_size(
+        self,
+        prefer: str = "",
+        timeout: float = 5.0,
+        *,
+        verified_serial: str = "",
+        fallback: tuple[int, int] = DEFAULT_SCREEN,
+    ) -> ScreenSizeInfo:
+        """启动预检读取手机物理/渲染分辨率：优先 RenderService，失败回退 DMS，再回退档案/默认值。"""
+        fb = _coerce_fallback_screen(fallback)
+
+        serial = verified_serial.strip()
+        if serial:
+            try:
+                self.ensure_hdc()
+            except HdcError as exc:
+                return ScreenSizeInfo(
+                    ok=False,
+                    width=fb[0],
+                    height=fb[1],
+                    source="fallback",
+                    message=f"未能读取屏幕分辨率（{exc}），已回退 {fb[0]}×{fb[1]}",
+                )
+        else:
+            conn = self.check_connection(prefer=prefer, timeout=min(timeout, 4.0))
+            if not conn.ok or not conn.serial:
+                return ScreenSizeInfo(
+                    ok=False,
+                    width=fb[0],
+                    height=fb[1],
+                    source="fallback",
+                    message=f"未能读取屏幕分辨率（{conn.message}），已回退 {fb[0]}×{fb[1]}",
+                )
+            serial = conn.serial
+
+        probes = [
+            (
+                "hidumper -s RenderService -a screen",
+                ["-t", serial, "shell", "hidumper", "-s", "RenderService", "-a", "screen"],
+                parse_render_service_screen,
+            ),
+            (
+                "hidumper -s DisplayManagerService -a -a",
+                ["-t", serial, "shell", "hidumper", "-s", "DisplayManagerService", "-a", "-a"],
+                parse_display_manager_screen,
+            ),
+        ]
+        last_error = ""
+        for source, args, parser in probes:
+            try:
+                rc, out, err = self._exec([self.hdc] + args, timeout=timeout)
+            except HdcError as exc:
+                last_error = str(exc)
+                continue
+            out_str = out if isinstance(out, str) else out.decode("utf-8", errors="replace")
+            err_str = err if isinstance(err, str) else err.decode("utf-8", errors="replace")
+            combined = "\n".join(p.strip() for p in (err_str, out_str) if p.strip()).strip()
+            if rc != 0 or "[fail]" in combined.lower():
+                last_error = combined or f"退出码 {rc}"
+                continue
+            info = parser(out_str, source=source, fallback=fb)
+            if info.ok:
+                return info
+            last_error = info.message
+
+        reason = f"（{last_error}）" if last_error else ""
+        return ScreenSizeInfo(
+            ok=False,
+            width=fb[0],
+            height=fb[1],
+            source="fallback",
+            message=f"读取屏幕分辨率失败{reason}，已回退档案/默认值 {fb[0]}×{fb[1]}",
+        )
+
     def connect(self, prefer: str = "") -> str:
         """选择一个 Connected 的 USB/TCP 目标。"""
         rows = self.list_targets()
@@ -589,6 +796,10 @@ class HdcDevice:
 
     def key_event(self, key: str) -> None:
         self._run(["shell", "uitest", "uiInput", "keyEvent", key], timeout=8)
+
+    def press_back(self) -> None:
+        """发送一次系统返回键（鸿蒙 uitest uiInput keyEvent Back）。"""
+        self.key_event("Back")
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, velocity: int = 1000) -> None:
         self._run(

@@ -19,6 +19,9 @@ LOGS_DIR = BASE_DIR / "logs"
 TEMPLATES_DIR = BASE_DIR / "assets" / "templates"
 CONFIG_PATH = DATA_DIR / "config.json"
 
+# 配置结构版本
+SCHEMA_VERSION = 2
+
 # 鸿蒙星空元服务（华为 Mate 80 Pro Max 实测）
 STAR_BUNDLE = "com.atomicservice.6917586830203553346"
 
@@ -29,6 +32,17 @@ DEFAULT_SCREEN = (1320, 2848)
 DEFAULT_KEEP_AWAKE_INTERVAL = 45
 MIN_KEEP_AWAKE_INTERVAL = 3
 MAX_KEEP_AWAKE_INTERVAL = 3600
+
+# 视觉三级匹配阈值与多尺度默认参数
+DEFAULT_VISION_COLOR_THRESHOLD = 0.72
+DEFAULT_VISION_GRAY_THRESHOLD = 0.66
+DEFAULT_VISION_EDGE_THRESHOLD = 0.55
+DEFAULT_VISION_FALLBACK_MARGIN = 0.08
+DEFAULT_VISION_SCALES: tuple[float, ...] = (0.75, 0.80, 0.90, 1.00, 1.12, 1.25, 1.40, 1.50)
+
+# 自愈状态机默认参数
+DEFAULT_RECOVERY_MAX_FAILURES = 5
+DEFAULT_RECOVERY_BACKOFF_SECONDS = 15
 
 
 def clamp_keep_awake_interval(value: object, default: int = DEFAULT_KEEP_AWAKE_INTERVAL) -> int:
@@ -61,11 +75,23 @@ def _coerce_int(value: object, default: int, min_val: int, max_val: int | None =
     return parsed
 
 
+def _coerce_float(value: object, default: float, min_val: float, max_val: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)  # type: ignore[arg-type]
+        if not math.isfinite(num):
+            return default
+    except (ValueError, TypeError, OverflowError):
+        return default
+    return max(min_val, min(max_val, num))
+
+
 def _coerce_point(value: object, default: tuple[int, int]) -> tuple[int, int]:
     if not isinstance(value, (list, tuple)) or len(value) != 2:
         return default
     x, y = value
-    if isinstance(x, bool) or isinstance(y, bool):
+    if isinstance(x, bool) or isinstance(y, bool) or x is None or y is None:
         return default
     try:
         fx, fy = float(x), float(y)
@@ -74,6 +100,32 @@ def _coerce_point(value: object, default: tuple[int, int]) -> tuple[int, int]:
         return (int(round(fx)), int(round(fy)))
     except (ValueError, TypeError, OverflowError):
         return default
+
+
+def _coerce_screen_size(value: object, default: tuple[int, int] = DEFAULT_SCREEN) -> tuple[int, int]:
+    pt = _coerce_point(value, default)
+    if pt[0] < 100 or pt[1] < 100 or pt[0] > 16384 or pt[1] > 16384:
+        return default
+    return pt
+
+
+def _coerce_scales(value: object, default: tuple[float, ...] = DEFAULT_VISION_SCALES) -> tuple[float, ...]:
+    if not isinstance(value, (list, tuple)) or not value:
+        return default
+    cleaned: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or item is None:
+            continue
+        try:
+            num = float(item)  # type: ignore[arg-type]
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if not math.isfinite(num) or num < 0.3 or num > 3.0:
+            continue
+        r = round(num, 4)
+        if r not in cleaned:
+            cleaned.append(r)
+    return tuple(cleaned) if cleaned else default
 
 
 def _coerce_bool(value: object, default: bool) -> bool:
@@ -92,7 +144,9 @@ def _coerce_bool(value: object, default: bool) -> bool:
 
 @dataclass
 class Config:
+    schema_version: int = SCHEMA_VERSION
     device: str = ""                 # 留空自动检测
+    profile_id: str = ""             # 留空按设备哈希自动匹配
     hdc_path: str = str(BIN_DIR / "hdc.exe")
     crop_name: str = "黄色向日葵"
     maturity_seconds: int = 60       # 成熟时间（秒）
@@ -102,11 +156,22 @@ class Config:
     auto_launch: bool = True         # 不在前台时自动拉起鸿蒙星空
     keep_awake_enabled: bool = True  # 等待期间防休眠/防锁屏保活（定时点击安全天空点）
     keep_awake_interval: int = DEFAULT_KEEP_AWAKE_INTERVAL  # 防休眠保活点击间隔（秒）
-    # 种子栏里目标作物的图标中心（当前 1320x2848 视图，模板匹配可自动校正）
+    # 最近识别/配置的屏幕尺寸（兼容参考值，运行期由截图实时刷新）
+    screen_size: tuple[int, int] = DEFAULT_SCREEN
+    # 视觉多尺度与换皮三级降级匹配阈值
+    vision_color_threshold: float = DEFAULT_VISION_COLOR_THRESHOLD
+    vision_gray_threshold: float = DEFAULT_VISION_GRAY_THRESHOLD
+    vision_edge_threshold: float = DEFAULT_VISION_EDGE_THRESHOLD
+    vision_fallback_margin: float = DEFAULT_VISION_FALLBACK_MARGIN
+    vision_scales: tuple[float, ...] = DEFAULT_VISION_SCALES
+    # 连续失败自愈状态机参数
+    recovery_max_failures: int = DEFAULT_RECOVERY_MAX_FAILURES
+    recovery_backoff_seconds: int = DEFAULT_RECOVERY_BACKOFF_SECONDS
+    # 种子栏里目标作物的图标中心（1320x2848 兼容基线，运行期优先通过设备档案相对锚点映射）
     seed_icon_hint: tuple[int, int] = (248, 2492)
     # 安全背景点：点击上方天空空白处，可关闭弹出面板而不会误触按钮/建筑（各皮肤通用）
     background_point: tuple[int, int] = (1000, 700)
-    # 好友采集相关（1320x2848 实测坐标）
+    # 好友采集相关（1320x2848 兼容基线，运行期通过设备档案与模板自适应）
     friend_tour_limit: int = 23
     friends_button: tuple[int, int] = (1200, 2530)
     first_visit_button: tuple[int, int] = (1090, 1260)
@@ -120,7 +185,9 @@ class Config:
         self.normalize()
 
     def normalize(self) -> None:
+        self.schema_version = SCHEMA_VERSION
         self.device = "" if self.device is None else str(self.device).strip()
+        self.profile_id = "" if self.profile_id is None else str(self.profile_id).strip()
         hdc_str = "" if self.hdc_path is None else str(self.hdc_path).strip()
         self.hdc_path = hdc_str or str(BIN_DIR / "hdc.exe")
         self.crop_name = ("" if self.crop_name is None else str(self.crop_name).strip()) or "黄色向日葵"
@@ -132,6 +199,26 @@ class Config:
         self.click_interval_ms = _coerce_int(self.click_interval_ms, 850, 100)
         self.max_cycle_retries = _coerce_int(self.max_cycle_retries, 3, 1)
         self.friend_tour_limit = _coerce_int(self.friend_tour_limit, 23, 1)
+        self.screen_size = _coerce_screen_size(self.screen_size, DEFAULT_SCREEN)
+        self.vision_color_threshold = _coerce_float(
+            self.vision_color_threshold, DEFAULT_VISION_COLOR_THRESHOLD, 0.30, 0.99
+        )
+        self.vision_gray_threshold = _coerce_float(
+            self.vision_gray_threshold, DEFAULT_VISION_GRAY_THRESHOLD, 0.25, 0.99
+        )
+        self.vision_edge_threshold = _coerce_float(
+            self.vision_edge_threshold, DEFAULT_VISION_EDGE_THRESHOLD, 0.20, 0.99
+        )
+        self.vision_fallback_margin = _coerce_float(
+            self.vision_fallback_margin, DEFAULT_VISION_FALLBACK_MARGIN, 0.0, 0.50
+        )
+        self.vision_scales = _coerce_scales(self.vision_scales, DEFAULT_VISION_SCALES)
+        self.recovery_max_failures = _coerce_int(
+            self.recovery_max_failures, DEFAULT_RECOVERY_MAX_FAILURES, 2, 20
+        )
+        self.recovery_backoff_seconds = _coerce_int(
+            self.recovery_backoff_seconds, DEFAULT_RECOVERY_BACKOFF_SECONDS, 3, 600
+        )
         self.background_point = _coerce_point(self.background_point, (1000, 700))
         self.seed_icon_hint = _coerce_point(self.seed_icon_hint, (248, 2492))
         self.friends_button = _coerce_point(self.friends_button, (1200, 2530))
@@ -144,14 +231,22 @@ class Config:
 
     def copy(self) -> "Config":
         """返回当前配置的独立副本，避免跨线程共享修改。"""
-        return replace(self)
+        return replace(self, vision_scales=tuple(self.vision_scales))
 
     def save(self, path: Path | None = None) -> None:
         self.normalize()
         target_path = Path(path) if path is not None else CONFIG_PATH
         target_path.parent.mkdir(parents=True, exist_ok=True)
         payload = self.__dict__.copy()
-        for key in ("seed_icon_hint", "background_point", "friends_button", "first_visit_button", "go_home_button"):
+        for key in (
+            "screen_size",
+            "vision_scales",
+            "seed_icon_hint",
+            "background_point",
+            "friends_button",
+            "first_visit_button",
+            "go_home_button",
+        ):
             payload[key] = list(getattr(self, key))
         target_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -164,6 +259,7 @@ class Config:
                 raw = json.loads(target_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     tuple_keys = (
+                        "screen_size",
                         "seed_icon_hint",
                         "background_point",
                         "friends_button",
@@ -188,6 +284,8 @@ class Config:
                             # 旧版默认背景点 (660,1200) 在新环境皮肤下会误触“星空许愿”，自动迁移到安全天空点
                             if key == "background_point" and value == (660, 1200):
                                 continue
+                        elif key == "vision_scales":
+                            value = _coerce_scales(value, DEFAULT_VISION_SCALES)
                         setattr(cfg, key, value)
             except (OSError, ValueError, TypeError):
                 pass

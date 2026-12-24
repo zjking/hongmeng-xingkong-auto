@@ -1,204 +1,614 @@
-"""截图识别：花园状态、弹层、成熟作物检测。"""
+"""截图识别：多模板多尺度匹配、换皮三级降级（color -> gray -> edge）与花园状态检测。"""
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Sequence
 
 import cv2
 import numpy as np
 
-from .config import TEMPLATES_DIR
+from .config import (
+    Config,
+    DEFAULT_VISION_COLOR_THRESHOLD,
+    DEFAULT_VISION_EDGE_THRESHOLD,
+    DEFAULT_VISION_FALLBACK_MARGIN,
+    DEFAULT_VISION_GRAY_THRESHOLD,
+    DEFAULT_VISION_SCALES,
+    TEMPLATES_DIR,
+)
 from .crops import all_seed_template_paths, seed_template_path
+from .metrics import BASE_WIDTH, ScreenMetrics
+from .templates import TemplatePool, _prepare_edge_map, imread_unicode
+
+
+@dataclass
+class MatchResult:
+    """多模板多尺度三级降级匹配的结构化结果。
+
+    - `score`：仅在 `found=True` 时为通过全部校验的有效匹配分；未命中时恒为 `0.0`。
+    - `rejected_score`：未命中时记录三层中最高的被拒候选参考分，供诊断使用，避免误作有效匹配。
+    - `color_score`：彩色层（Tier 1）的原始最高相关分参考。
+    """
+
+    found: bool
+    center: tuple[int, int] | None = None
+    bbox: tuple[int, int, int, int] | None = None
+    score: float = 0.0
+    second_score: float = 0.0
+    margin: float = 0.0
+    mode: str = "none"  # "color" | "gray" | "edge" | "none"
+    scale: float = 1.0
+    template_name: str = ""
+    rejected_score: float = 0.0
+    color_score: float = 0.0
 
 
 def imread(path: str | Path):
-    img = cv2.imread(str(path))
+    img = imread_unicode(path, grayscale=False)
     if img is None:
         raise ValueError(f"无法读取图片：{path}")
     return img
 
 
-def load_template(name: str):
-    path = TEMPLATES_DIR / name
-    tpl = cv2.imread(str(path))
+def load_template(name: str, templates_dir: str | Path = TEMPLATES_DIR):
+    path = Path(templates_dir) / name
+    tpl = imread_unicode(path, grayscale=False)
     if tpl is None:
         raise FileNotFoundError(f"缺少模板：{path}")
     return tpl
 
 
+def _best_and_second_peak(res: np.ndarray, tpl_w: int, tpl_h: int) -> tuple[float, float, tuple[int, int]]:
+    """从 TM_CCOEFF_NORMED 响应图中提取主峰与经邻域抑制后的次优独立峰分数。"""
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    if not math.isfinite(max_val):
+        return 0.0, 0.0, (0, 0)
+
+    rh, rw = res.shape[:2]
+    mx, my = int(max_loc[0]), int(max_loc[1])
+    # 按模板尺寸对主峰邻域做 NMS 抑制，避免相邻像素误杀合法匹配
+    rx = max(4, tpl_w // 2)
+    ry = max(4, tpl_h // 2)
+    sx0 = max(0, mx - rx)
+    sy0 = max(0, my - ry)
+    sx1 = min(rw, mx + rx + 1)
+    sy1 = min(rh, my + ry + 1)
+
+    work = res.copy()
+    work[sy0:sy1, sx0:sx1] = -2.0
+    second_raw = float(work.max()) if work.size > 0 else -2.0
+    if not math.isfinite(second_raw) or second_raw <= -1.5:
+        second_score = 0.0
+    else:
+        second_score = max(0.0, second_raw)
+    return float(max_val), second_score, (mx, my)
+
+
+def _clamp_region(img_shape: tuple[int, ...], region: tuple[int, int, int, int] | None) -> tuple[int, int, int, int]:
+    h, w = int(img_shape[0]), int(img_shape[1])
+    if region is None:
+        return (0, 0, w, h)
+    x0, y0, x1, y1 = [int(round(v)) for v in region]
+    x0 = max(0, min(w, x0))
+    y0 = max(0, min(h, y0))
+    x1 = max(0, min(w, x1))
+    y1 = max(0, min(h, y1))
+    return (x0, y0, x1, y1)
+
+
 class Vision:
-    # 场景相机可缩放，向日葵成熟模板用多尺度覆盖常见缩放范围
-    FLOWER_SCALES = (0.75, 0.85, 0.95, 1.05, 1.15, 1.25, 1.35, 1.45, 1.55)
+    # 场景相机可缩放，成熟花盘模板用多尺度覆盖常见缩放范围
+    FLOWER_SCALES = (0.75, 0.85, 0.95, 1.00, 1.10, 1.25, 1.40, 1.50)
+    # 固定 UI 相对屏宽基准缩放后的微调尺度（优先匹配 1.00，覆盖 0.8x~1.5x 缩放）
+    UI_SCALES = (1.00, 0.80, 1.25, 1.50, 0.90, 1.12)
     FLOWER_THRESHOLD = 0.60
     FLOWER_MIN_DIST = 68
 
-    def __init__(self, templates_dir: str | Path = TEMPLATES_DIR):
+    @staticmethod
+    def _order_scales_native_first(scales: tuple[float, ...]) -> tuple[float, ...]:
+        out: list[float] = []
+        for s in scales:
+            if abs(s - 1.0) < 1e-4 and s not in out:
+                out.append(s)
+        for s in scales:
+            if s not in out:
+                out.append(s)
+        return tuple(out) if out else (1.0,)
+
+    def __init__(
+        self,
+        templates_dir: str | Path = TEMPLATES_DIR,
+        cfg: Config | None = None,
+    ):
         self.dir = Path(templates_dir)
-        self.flower = load_template("flower_head.png")
-        self.go_space = load_template("go_space.png")
-        self.friend_button = load_template("friend_button.png")
-        # 兼容多套环境皮肤：friend_button.png / friend_button_skin.png / 以后新增的 friend_button_*.png
-        self.friend_buttons = []
-        for path in sorted(self.dir.glob("friend_button*.png")):
-            tpl = cv2.imread(str(path))
-            if tpl is not None:
-                self.friend_buttons.append(tpl)
-        self.basket = load_template("basket.png")
-        self.seedbar = load_template("seedbar_sunflower.png")
-        self.scissors_mask = cv2.imread(str(self.dir / "scissors_mask.png"), cv2.IMREAD_GRAYSCALE)
-        if self.scissors_mask is None:
-            raise FileNotFoundError("缺少模板：scissors_mask.png")
-        self.big_scissors = load_template("big_scissors.png")
-        self._seed_cache: dict[Path, tuple[float, object]] = {}
+        self.cfg = cfg
+        self.pool = TemplatePool(self.dir)
+        self.color_threshold = float(getattr(cfg, "vision_color_threshold", DEFAULT_VISION_COLOR_THRESHOLD))
+        self.gray_threshold = float(getattr(cfg, "vision_gray_threshold", DEFAULT_VISION_GRAY_THRESHOLD))
+        self.edge_threshold = float(getattr(cfg, "vision_edge_threshold", DEFAULT_VISION_EDGE_THRESHOLD))
+        self.fallback_margin = float(getattr(cfg, "vision_fallback_margin", DEFAULT_VISION_FALLBACK_MARGIN))
+        cfg_scales = getattr(cfg, "vision_scales", None) if cfg is not None else None
+        if cfg_scales:
+            ordered = self._order_scales_native_first(tuple(float(s) for s in cfg_scales))
+            self.default_scales: tuple[float, ...] = ordered
+            self.ui_scales: tuple[float, ...] = ordered
+            self.flower_scales: tuple[float, ...] = ordered
+        else:
+            self.default_scales = self.UI_SCALES
+            self.ui_scales = self.UI_SCALES
+            self.flower_scales = self.FLOWER_SCALES
 
-    def _load_seed(self, path: Path):
-        try:
-            stamp = path.stat().st_mtime_ns
-        except OSError:
-            return None
-        cached = self._seed_cache.get(path)
-        if cached and cached[0] == stamp:
-            return cached[1]
-        tpl = cv2.imread(str(path))
-        if tpl is None:
-            return None
-        self._seed_cache[path] = (stamp, tpl)
-        return tpl
+        # 保持向后兼容的模板属性（不强求非核心模板存在，避免单测自定义空目录失败）
+        self.flower = imread_unicode(self.dir / "flower_head.png")
+        self.go_space = imread_unicode(self.dir / "go_space.png")
+        self.friend_button = imread_unicode(self.dir / "friend_button.png")
+        self.friend_buttons = [
+            tpl
+            for p in self.pool.list_group_paths("friend_button")
+            if (tpl := imread_unicode(p)) is not None
+        ]
+        self.basket = imread_unicode(self.dir / "basket.png")
+        self.seedbar = imread_unicode(self.dir / "seedbar_sunflower.png")
+        self.scissors_mask = imread_unicode(self.dir / "scissors_mask.png", grayscale=True)
+        self.big_scissors = imread_unicode(self.dir / "big_scissors.png")
 
-    # ---------- 基础 ----------
+    def reload_templates(self) -> None:
+        """清空缩放缓存并刷新模板属性（GUI 补采新模板后即时生效）。"""
+        self.pool.clear_cache()
+        self.flower = imread_unicode(self.dir / "flower_head.png")
+        self.friend_button = imread_unicode(self.dir / "friend_button.png")
+        self.friend_buttons = [
+            tpl
+            for p in self.pool.list_group_paths("friend_button")
+            if (tpl := imread_unicode(p)) is not None
+        ]
+        self.basket = imread_unicode(self.dir / "basket.png")
+        self.seedbar = imread_unicode(self.dir / "seedbar_sunflower.png")
+        self.scissors_mask = imread_unicode(self.dir / "scissors_mask.png", grayscale=True)
+        self.big_scissors = imread_unicode(self.dir / "big_scissors.png")
+
+    # ---------- 基础单模板匹配（保留向后兼容） ----------
     @staticmethod
     def match(img_bgr, tpl, region: tuple[int, int, int, int] | None = None):
-        """在区域中做模板匹配，返回 (score, center_x, center_y) 或 (0.0, None, None)。"""
-        h, w = img_bgr.shape[:2]
-        x0, y0, x1, y1 = region if region else (0, 0, w, h)
-        x0, y0 = max(0, int(x0)), max(0, int(y0))
-        x1, y1 = min(w, int(x1)), min(h, int(y1))
+        """在区域中做单尺度模板匹配，返回 (score, center_x, center_y) 或 (0.0, None, None)。"""
+        if img_bgr is None or tpl is None:
+            return 0.0, None, None
+        x0, y0, x1, y1 = _clamp_region(img_bgr.shape, region)
+        if x1 <= x0 or y1 <= y0:
+            return 0.0, None, None
         crop = img_bgr[y0:y1, x0:x1]
         th, tw = tpl.shape[:2]
         if crop.shape[0] < th or crop.shape[1] < tw:
             return 0.0, None, None
         res = cv2.matchTemplate(crop, tpl, cv2.TM_CCOEFF_NORMED)
         _, mx, _, loc = cv2.minMaxLoc(res)
+        if not math.isfinite(mx):
+            return 0.0, None, None
         return float(mx), x0 + loc[0] + tw // 2, y0 + loc[1] + th // 2
 
-    # ---------- 页面 / 弹层 ----------
-    def detect_state(self, img_bgr) -> dict:
-        h, w = img_bgr.shape[:2]
-        basket_score, bx, by = self.match(
-            img_bgr, self.basket, (int(w * 0.20), int(h * 0.80), int(w * 0.80), h)
-        )
-        # 种子栏是屏幕固定 UI：只要任意一种已保存的作物种子图标出现在底部区域，即认为种子栏打开
-        seed_score, sx, sy = 0.0, None, None
-        region = (int(w * 0.03), int(h * 0.82), int(w * 0.97), h)
-        for path in all_seed_template_paths():
-            tpl = self._load_seed(path)
+    # ---------- 统一多模板 + 多尺度 + 三级换皮降级匹配 ----------
+    def _collect_template_paths(
+        self,
+        group: str | None = None,
+        paths: Sequence[Path] | None = None,
+    ) -> list[Path]:
+        found: list[Path] = []
+        seen: set[Path] = set()
+        if group:
+            for p in self.pool.list_group_paths(group):
+                if p not in seen:
+                    seen.add(p)
+                    found.append(p)
+        if paths:
+            for p in paths:
+                pp = Path(p)
+                if pp.is_file() and pp not in seen:
+                    seen.add(pp)
+                    found.append(pp)
+        return found
+
+    def _run_tier(
+        self,
+        roi_img: np.ndarray,
+        offset_xy: tuple[int, int],
+        tpl_entries: list[tuple[str, float, np.ndarray]],
+        *,
+        mode: str,
+        threshold: float,
+        require_margin: float,
+    ) -> tuple[MatchResult | None, MatchResult | None]:
+        """在单个降级层级上遍历所有 (template, scale) 候选。
+
+        返回 (通过阈值的最优 MatchResult, 全部候选中的最高分参考 MatchResult)。
+        """
+        x0, y0 = offset_xy
+        rh, rw = roi_img.shape[:2]
+        best_pass: MatchResult | None = None
+        best_any: MatchResult | None = None
+
+        if mode == "edge":
+            if int(np.count_nonzero(roi_img > 10)) < 12:
+                return None, None
+
+        for tpl_name, sc, tpl in tpl_entries:
             if tpl is None:
                 continue
-            sc, cx, cy = self.match(img_bgr, tpl, region)
-            if sc > seed_score:
-                seed_score, sx, sy = sc, cx, cy
-        if seed_score < 0.5:
-            sc, cx, cy = self.match(img_bgr, self.seedbar, region)
-            if sc > seed_score:
-                seed_score, sx, sy = sc, cx, cy
-        # 自家花园用屏幕固定的“好友”按钮模板判断（支持多套环境皮肤），不受场景缩放/平移和皮肤变化影响
-        garden_score, gx, gy = 0.0, None, None
-        region = (int(w * 0.78), int(h * 0.80), w, int(h * 0.98))
-        for tpl in self.friend_buttons:
-            sc, cx, cy = self.match(img_bgr, tpl, region)
-            if sc > garden_score:
-                garden_score, gx, gy = sc, cx, cy
-        garden = garden_score >= 0.72
+            th, tw = tpl.shape[:2]
+            # 严防缩放后模板大于 ROI 导致 OpenCV 抛异常
+            if th < 4 or tw < 4 or th > rh or tw > rw:
+                continue
+            if mode == "edge" and int(np.count_nonzero(tpl > 10)) < 12:
+                continue
+            try:
+                res = cv2.matchTemplate(roi_img, tpl, cv2.TM_CCOEFF_NORMED)
+            except cv2.error:
+                continue
+            score, second_score, (lx, ly) = _best_and_second_peak(res, tw, th)
+            margin = max(0.0, score - second_score)
+            bx0 = x0 + lx
+            by0 = y0 + ly
+            bx1 = bx0 + tw
+            by1 = by0 + th
+            cand = MatchResult(
+                found=False,
+                center=(bx0 + tw // 2, by0 + th // 2),
+                bbox=(bx0, by0, bx1, by1),
+                score=score,
+                second_score=second_score,
+                margin=margin,
+                mode=mode,
+                scale=float(sc),
+                template_name=tpl_name,
+            )
+            if best_any is None or cand.score > best_any.score:
+                best_any = cand
+            passed = cand.score >= threshold and (require_margin <= 0.0 or cand.margin >= require_margin)
+            if passed and mode == "gray":
+                # 灰度降级防模糊背景误检：确认命中区域具备真实轮廓边缘（过滤高斯模糊/纯色渐变误触发）
+                patch = roi_img[ly : ly + th, lx : lx + tw]
+                if int(cv2.countNonZero(cv2.Canny(patch, 40, 120))) < 12:
+                    passed = False
+            if passed:
+                if best_pass is None or cand.score > best_pass.score:
+                    best_pass = MatchResult(
+                        found=True,
+                        center=cand.center,
+                        bbox=cand.bbox,
+                        score=cand.score,
+                        second_score=cand.second_score,
+                        margin=cand.margin,
+                        mode=mode,
+                        scale=cand.scale,
+                        template_name=cand.template_name,
+                    )
+                    if mode == "color" and best_pass.score >= 0.90:
+                        return best_pass, best_any
+        return best_pass, best_any
+
+    def match_multi(
+        self,
+        img_bgr: np.ndarray,
+        group: str | None = None,
+        *,
+        paths: Sequence[Path] | None = None,
+        region: tuple[int, int, int, int] | None = None,
+        scales: Sequence[float] | None = None,
+        color_threshold: float | None = None,
+        gray_threshold: float | None = None,
+        edge_threshold: float | None = None,
+        fallback_margin: float | None = None,
+        allow_fallback: bool = True,
+        screen_w: int | None = None,
+    ) -> MatchResult:
+        """多模板 + 多尺度 + 三级降级匹配（Color -> Gray+Margin -> Edge+Margin）。"""
+        if img_bgr is None or img_bgr.size == 0:
+            return MatchResult(found=False)
+
+        tpl_paths = self._collect_template_paths(group=group, paths=paths)
+        if not tpl_paths:
+            return MatchResult(found=False)
+
+        h, w = img_bgr.shape[:2]
+        eff_screen_w = int(screen_w) if screen_w is not None else int(w)
+        x0, y0, x1, y1 = _clamp_region(img_bgr.shape, region)
+        if x1 <= x0 or y1 <= y0:
+            return MatchResult(found=False)
+        roi_bgr = img_bgr[y0:y1, x0:x1]
+
+        use_scales = tuple(scales) if scales else self.default_scales
+        c_thr = self.color_threshold if color_threshold is None else float(color_threshold)
+        g_thr = self.gray_threshold if gray_threshold is None else float(gray_threshold)
+        e_thr = self.edge_threshold if edge_threshold is None else float(edge_threshold)
+        m_thr = self.fallback_margin if fallback_margin is None else float(fallback_margin)
+
+        # Tier 1: Color (BGR)
+        color_entries: list[tuple[str, float, np.ndarray]] = []
+        for sc in use_scales:
+            for p in tpl_paths:
+                arr = self.pool.get_scaled_from_path(p, screen_w=eff_screen_w, scale=sc, mode="bgr")
+                if arr is not None:
+                    color_entries.append((p.name, float(sc), arr))
+        passed_c, best_c = self._run_tier(
+            roi_bgr, (x0, y0), color_entries, mode="color", threshold=c_thr, require_margin=0.0
+        )
+        raw_color_score = float(best_c.score) if best_c is not None else 0.0
+        if passed_c is not None:
+            passed_c.color_score = float(passed_c.score)
+            return passed_c
+
+        best_overall = best_c
+        if not allow_fallback:
+            return self._miss_from(best_overall, color_score=raw_color_score)
+
+        # Tier 2: Gray + NMS Margin + 边缘轮廓守卫 + ROI 先验
+        roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY) if roi_bgr.ndim == 3 else roi_bgr
+        gray_entries: list[tuple[str, float, np.ndarray]] = []
+        for sc in use_scales:
+            for p in tpl_paths:
+                arr = self.pool.get_scaled_from_path(p, screen_w=eff_screen_w, scale=sc, mode="gray")
+                if arr is not None:
+                    gray_entries.append((p.name, float(sc), arr))
+        passed_g, best_g = self._run_tier(
+            roi_gray, (x0, y0), gray_entries, mode="gray", threshold=g_thr, require_margin=m_thr
+        )
+        if passed_g is not None:
+            passed_g.color_score = raw_color_score
+            return passed_g
+        if best_g is not None and (best_overall is None or best_g.score > best_overall.score):
+            best_overall = best_g
+
+        # Tier 3: Edge (Canny) + NMS Margin + ROI 先验
+        roi_edge = _prepare_edge_map(roi_gray)
+        edge_entries: list[tuple[str, float, np.ndarray]] = []
+        for sc in use_scales:
+            for p in tpl_paths:
+                arr = self.pool.get_scaled_from_path(p, screen_w=eff_screen_w, scale=sc, mode="edge")
+                if arr is not None:
+                    edge_entries.append((p.name, float(sc), arr))
+        passed_e, best_e = self._run_tier(
+            roi_edge, (x0, y0), edge_entries, mode="edge", threshold=e_thr, require_margin=m_thr
+        )
+        if passed_e is not None:
+            passed_e.color_score = raw_color_score
+            return passed_e
+        if best_e is not None and (best_overall is None or best_e.score > best_overall.score):
+            best_overall = best_e
+
+        return self._miss_from(best_overall, color_score=raw_color_score)
+
+    @staticmethod
+    def _miss_from(best: MatchResult | None, *, color_score: float = 0.0) -> MatchResult:
+        if best is None:
+            return MatchResult(found=False, mode="none", score=0.0, rejected_score=0.0, color_score=color_score)
+        return MatchResult(
+            found=False,
+            center=None,
+            bbox=best.bbox,
+            score=0.0,
+            second_score=best.second_score,
+            margin=best.margin,
+            mode="none",
+            scale=best.scale,
+            template_name=best.template_name,
+            rejected_score=float(best.score),
+            color_score=float(color_score),
+        )
+
+    # ---------- 页面 / 弹层状态识别 ----------
+    def detect_state(self, img_bgr: np.ndarray) -> dict:
+        h, w = img_bgr.shape[:2]
+        metrics = ScreenMetrics(w, h)
+
+        # 使用底部等比 ROI，在 16:9 与 20:9 等异宽高比下均不截断底部按钮
+        basket_roi = metrics.bottom_band_roi(0.18, 0.82, top_dist_from_bottom_base=650, bottom_dist_from_bottom_base=0)
+        basket_res = self.match_multi(
+            img_bgr,
+            group="basket",
+            region=basket_roi,
+            scales=self.ui_scales,
+            color_threshold=max(self.color_threshold, 0.74),
+        )
+
+        # 种子栏：匹配 crops/* 与 seedbar* 模板池（始终遵循 self.dir）
+        seed_roi = metrics.bottom_band_roi(0.02, 0.98, top_dist_from_bottom_base=620, bottom_dist_from_bottom_base=0)
+        seed_paths = self.pool.list_group_paths("crops") + self.pool.list_group_paths("seedbar")
+        if not seed_paths:
+            seed_paths = all_seed_template_paths(templates_dir=self.dir)
+        seed_res = self.match_multi(
+            img_bgr,
+            paths=seed_paths,
+            region=seed_roi,
+            scales=self.ui_scales,
+            color_threshold=max(self.color_threshold, 0.74),
+        )
+
+        # 自家花园：右下角“好友”按钮（支持多皮肤 + 换皮降级）
+        friend_roi = metrics.bottom_band_roi(0.74, 1.00, top_dist_from_bottom_base=650, bottom_dist_from_bottom_base=0)
+        garden_res = self.match_multi(
+            img_bgr,
+            group="friend_button",
+            region=friend_roi,
+            scales=self.ui_scales,
+        )
+
+        garden = bool(garden_res.found)
+        basket_open = bool(basket_res.found)
+        seedbar_open = bool(seed_res.found)
         return {
             "garden": garden,
-            "go_score": garden_score,
-            "go_center": (gx, gy) if gx is not None else None,
-            "basket": basket_score >= 0.75,
-            "basket_score": basket_score,
-            "basket_center": (bx, by) if bx is not None else None,
-            "seedbar": seed_score >= 0.75,
-            "seedbar_score": seed_score,
-            "seedbar_center": (sx, sy) if sx is not None else None,
-            "clean": garden and basket_score < 0.75 and seed_score < 0.75,
+            "go_score": float(garden_res.score),
+            "go_color_score": float(garden_res.color_score),
+            "go_rejected_score": float(garden_res.rejected_score),
+            "go_center": garden_res.center,
+            "garden_mode": garden_res.mode,
+            "garden_template": garden_res.template_name,
+            "basket": basket_open,
+            "basket_score": float(basket_res.score),
+            "basket_rejected_score": float(basket_res.rejected_score),
+            "basket_center": basket_res.center,
+            "basket_mode": basket_res.mode,
+            "seedbar": seedbar_open,
+            "seedbar_score": float(seed_res.score),
+            "seedbar_rejected_score": float(seed_res.rejected_score),
+            "seedbar_center": seed_res.center,
+            "seedbar_mode": seed_res.mode,
+            "clean": garden and (not basket_open) and (not seedbar_open),
+            "screen_size": (w, h),
+            "matches": {
+                "garden": garden_res,
+                "basket": basket_res,
+                "seedbar": seed_res,
+            },
         }
 
-    def find_seed_icon(self, img_bgr, crop_name: str):
-        """在底部种子栏区域查找指定作物的种子图标，返回 ((x, y), score)。"""
-        path = seed_template_path(crop_name)
-        tpl = self._load_seed(path)
-        if tpl is None:
+    def find_seed_icon(self, img_bgr: np.ndarray, crop_name: str):
+        """在底部种子栏区域多尺度查找指定作物的种子图标，返回 ((x, y), score)。"""
+        path = seed_template_path(crop_name, templates_dir=self.dir)
+        if not path.is_file():
             return None, 0.0
         h, w = img_bgr.shape[:2]
-        sc, cx, cy = self.match(img_bgr, tpl, (int(w * 0.02), int(h * 0.80), int(w * 0.98), h))
-        if sc >= 0.72 and cx is not None:
-            return (cx, cy), sc
-        return None, sc
+        metrics = ScreenMetrics(w, h)
+        roi = metrics.bottom_band_roi(0.01, 0.99, top_dist_from_bottom_base=650, bottom_dist_from_bottom_base=0)
+        res = self.match_multi(
+            img_bgr,
+            paths=[path],
+            region=roi,
+            scales=self.ui_scales,
+        )
+        if res.found and res.center is not None:
+            return res.center, float(res.score)
+        return None, float(res.rejected_score)
+
+    def find_go_home(self, img_bgr: np.ndarray) -> MatchResult:
+        """在右侧区域多模板/多尺度查找回家按钮（需存在 go_home* 模板）。"""
+        h, w = img_bgr.shape[:2]
+        metrics = ScreenMetrics(w, h)
+        roi = metrics.bottom_band_roi(0.72, 1.00, top_dist_from_bottom_base=1100, bottom_dist_from_bottom_base=220)
+        return self.match_multi(img_bgr, group="go_home", region=roi, scales=self.ui_scales)
+
+    def find_popup_close(self, img_bgr: np.ndarray) -> MatchResult:
+        """在安全可视区内查找弹窗关闭按钮（popup_close* 模板池）。"""
+        h, w = img_bgr.shape[:2]
+        metrics = ScreenMetrics(w, h)
+        roi = (0, metrics.top_safe_y, w, metrics.bottom_safe_y)
+        return self.match_multi(img_bgr, group="popup_close", region=roi, scales=self.ui_scales)
 
     # ---------- 成熟向日葵检测 ----------
     @staticmethod
-    def _nms(points: list[tuple[float, float, float]], min_dist: float) -> list[tuple[float, float, float]]:
-        """points: (score, x, y)；按分数贪心去重。"""
-        kept: list[tuple[float, float, float]] = []
-        for score, x, y in sorted(points, reverse=True):
-            if all((x - kx) ** 2 + (y - ky) ** 2 >= min_dist ** 2 for _, kx, ky in kept):
-                kept.append((score, x, y))
+    def _nms(points: list[tuple[float, float, float, str]], min_dist: float) -> list[tuple[float, float, float, str]]:
+        """points: (score, x, y, mode)；按分数贪心去重。"""
+        kept: list[tuple[float, float, float, str]] = []
+        min_d2 = float(min_dist) ** 2
+        for score, x, y, mode in sorted(points, key=lambda it: it[0], reverse=True):
+            if all((x - kx) ** 2 + (y - ky) ** 2 >= min_d2 for _, kx, ky, _ in kept):
+                kept.append((score, x, y, mode))
         return kept
 
-    def find_mature_flowers(self, img_bgr) -> list[dict]:
-        """在整个花园区域多尺度匹配成熟向日葵花盘，返回去重后的中心点。"""
+    def find_mature_flowers(self, img_bgr: np.ndarray) -> list[dict]:
+        """在整个花园区域多模板 + 多尺度匹配成熟花盘，支持换皮降级并返回去重后的中心点。"""
         h, w = img_bgr.shape[:2]
-        x0, y0, x1, y1 = int(w * 0.03), int(h * 0.46), int(w * 0.97), int(h * 0.80)
-        roi = img_bgr[y0:y1, x0:x1]
-        candidates: list[tuple[float, float, float]] = []
-        th0, tw0 = self.flower.shape[:2]
-        for scale in self.FLOWER_SCALES:
-            tpl = cv2.resize(self.flower, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-            if roi.shape[0] < tpl.shape[0] or roi.shape[1] < tpl.shape[1]:
-                continue
-            res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
-            work = res.copy()
-            radius = max(30, int(42 * scale))
-            while True:
-                _, mx, _, loc = cv2.minMaxLoc(work)
-                if mx < self.FLOWER_THRESHOLD:
-                    break
-                cx = x0 + loc[0] + tpl.shape[1] // 2
-                cy = y0 + loc[1] + tpl.shape[0] // 2
-                candidates.append((float(mx), float(cx), float(cy)))
-                cv2.circle(work, loc, radius, 0.0, -1)
-        merged = self._nms(candidates, self.FLOWER_MIN_DIST)
-        return [{"score": s, "x": int(round(x)), "y": int(round(y))} for s, x, y in merged]
+        metrics = ScreenMetrics(w, h)
+        x0, y0, x1, y1 = metrics.roi_to_px(0.03, 0.42, 0.97, 0.82)
+        roi_bgr = img_bgr[y0:y1, x0:x1]
+        tpl_paths = self.pool.list_group_paths("flower_head")
+        if not tpl_paths:
+            return []
+
+        candidates: list[tuple[float, float, float, str]] = []
+        min_dist = max(24.0, self.FLOWER_MIN_DIST * metrics.scale)
+
+        def _scan_mode(roi_img: np.ndarray, mode: str, threshold: float, require_margin: float) -> None:
+            if mode == "edge" and int(np.count_nonzero(roi_img > 10)) < 16:
+                return
+            rh, rw = roi_img.shape[:2]
+            pool_mode = "bgr" if mode == "color" else mode
+            for scale in self.flower_scales:
+                for p in tpl_paths:
+                    tpl = self.pool.get_scaled_from_path(p, screen_w=w, scale=scale, mode=pool_mode)
+                    if tpl is None:
+                        continue
+                    th, tw = tpl.shape[:2]
+                    if th < 6 or tw < 6 or th > rh or tw > rw:
+                        continue
+                    if mode == "edge" and int(np.count_nonzero(tpl > 10)) < 12:
+                        continue
+                    try:
+                        res = cv2.matchTemplate(roi_img, tpl, cv2.TM_CCOEFF_NORMED)
+                    except cv2.error:
+                        continue
+                    # 多实例成熟花显著性判据：相对响应图 p95 背景基线比较，避免多朵相同花互为次优峰误杀
+                    bg_p95 = max(0.0, float(np.percentile(res, 95))) if require_margin > 0.0 and res.size > 0 else 0.0
+                    work = res.copy()
+                    radius = max(18, int(round(42 * scale * metrics.scale)))
+                    while True:
+                        _, mx, _, loc = cv2.minMaxLoc(work)
+                        if not math.isfinite(mx) or mx < threshold:
+                            break
+                        if require_margin > 0.0 and (float(mx) - bg_p95) < require_margin:
+                            break
+                        lx, ly = int(loc[0]), int(loc[1])
+                        if mode == "gray":
+                            patch = roi_img[ly : ly + th, lx : lx + tw]
+                            if int(cv2.countNonZero(cv2.Canny(patch, 40, 120))) < 12:
+                                cv2.circle(work, loc, radius, -1.0, -1)
+                                continue
+                        cx = x0 + lx + tw / 2.0
+                        cy = y0 + ly + th / 2.0
+                        candidates.append((float(mx), float(cx), float(cy), mode))
+                        cv2.circle(work, loc, radius, -1.0, -1)
+                        if len(candidates) >= 80:
+                            break
+
+        _scan_mode(roi_bgr, "color", self.FLOWER_THRESHOLD, 0.0)
+        if not candidates:
+            roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY) if roi_bgr.ndim == 3 else roi_bgr
+            _scan_mode(roi_gray, "gray", max(self.gray_threshold, 0.66), self.fallback_margin)
+        if not candidates:
+            roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY) if roi_bgr.ndim == 3 else roi_bgr
+            roi_edge = _prepare_edge_map(roi_gray)
+            _scan_mode(roi_edge, "edge", max(self.edge_threshold, 0.58), self.fallback_margin)
+
+        merged = self._nms(candidates, min_dist)
+        return [
+            {"score": s, "x": int(round(x)), "y": int(round(y)), "mode": mode}
+            for s, x, y, mode in merged
+        ]
 
     # ---------- 空地块点击点 ----------
     @staticmethod
-    def soil_mask(img_bgr):
+    def soil_mask(img_bgr: np.ndarray):
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
         h, s, v = cv2.split(hsv)
         mask = ((h >= 6) & (h < 28) & (s > 65) & (v >= 35) & (v < 210)).astype(np.uint8) * 255
         H = img_bgr.shape[0]
         mask[: int(H * 0.30)] = 0
-        mask[int(H * 0.86):] = 0
+        mask[int(H * 0.86) :] = 0
         return mask
 
-    def guess_plot_point(self, img_bgr) -> tuple[int, int] | None:
-        """给一个大概率落在已解锁地块内的点（用于点击空地打开种子栏）。"""
+    def guess_plot_point(self, img_bgr: np.ndarray) -> tuple[int, int] | None:
+        """给一个大概率落在已解锁地块内的点（分辨率自适应面积与搜索半径）。"""
+        h, w = img_bgr.shape[:2]
+        metrics = ScreenMetrics(w, h)
         mask = self.soil_mask(img_bgr)
-        closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        k = max(3, int(round(9 * metrics.scale)) | 1)
+        closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
         n, labels, stats, _ = cv2.connectedComponentsWithStats(closed, 8)
         if n <= 1:
             return None
         idx = max(range(1, n), key=lambda i: stats[i, cv2.CC_STAT_AREA])
-        if stats[idx, cv2.CC_STAT_AREA] < 30000:
+        min_area = max(3000, int(round(30000 * metrics.scale * metrics.height_scale)))
+        if stats[idx, cv2.CC_STAT_AREA] < min_area:
             return None
         blob = (labels == idx).astype(np.uint8)
         ys, xs = np.nonzero(blob)
         cx, cy = float(xs.mean()), float(ys.mean())
-        # 若质心恰好落在非土壤区域（作物遮挡），取距离变换峰值附近
         if not blob[int(round(cy)), int(round(cx))]:
             dist = cv2.distanceTransform(blob, cv2.DIST_L2, 5)
-            # 在质心周围 200px 内找距离最大的土壤像素
-            yy0, yy1 = max(0, int(cy - 200)), min(blob.shape[0], int(cy + 200))
-            xx0, xx1 = max(0, int(cx - 200)), min(blob.shape[1], int(cx + 200))
+            rad = max(40, int(round(200 * metrics.scale)))
+            yy0, yy1 = max(0, int(cy - rad)), min(blob.shape[0], int(cy + rad))
+            xx0, xx1 = max(0, int(cx - rad)), min(blob.shape[1], int(cx + rad))
             sub = dist[yy0:yy1, xx0:xx1]
             _, _, _, loc = cv2.minMaxLoc(sub)
             cx, cy = xx0 + loc[0], yy0 + loc[1]
@@ -206,61 +616,114 @@ class Vision:
 
     # ---------- 好友花园 ----------
     @staticmethod
-    def white_mask(img_bgr):
+    def white_mask(img_bgr: np.ndarray):
         hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
         _, s, v = cv2.split(hsv)
         return ((v >= 195) & (s <= 70)).astype(np.uint8) * 255
 
-    def find_friend_markers(self, img_bgr, threshold: float = 0.54) -> list[dict]:
-        """检测好友花园里花朵上方的白色小剪刀标记。"""
+    def find_friend_markers(self, img_bgr: np.ndarray, threshold: float = 0.54) -> list[dict]:
+        """检测好友花园花朵上方的白色小剪刀标记（动态屏宽缩放 + 多尺度 + scissors_marker 兜底）。"""
         h, w = img_bgr.shape[:2]
-        x0, y0, x1, y1 = int(w * 0.03), int(h * 0.455), int(w * 0.97), int(h * 0.72)
-        roi = self.white_mask(img_bgr)[y0:y1, x0:x1]
-        th, tw = self.scissors_mask.shape[:2]
-        if roi.shape[0] < th or roi.shape[1] < tw:
-            return []
-        res = cv2.matchTemplate(roi, self.scissors_mask, cv2.TM_CCOEFF_NORMED)
-        work = res.copy()
-        raw: list[tuple[float, float, float]] = []
-        while True:
-            _, mx, _, loc = cv2.minMaxLoc(work)
-            if mx < threshold:
-                break
-            cx = x0 + loc[0] + tw // 2
-            cy = y0 + loc[1] + th // 2
-            raw.append((float(mx), float(cx), float(cy)))
-            cv2.circle(work, loc, 36, 0.0, -1)
-        merged = self._nms(raw, 45)
-        return [{"score": s, "x": int(round(x)), "y": int(round(y))} for s, x, y in merged if s >= threshold]
+        metrics = ScreenMetrics(w, h)
+        x0, y0, x1, y1 = metrics.roi_to_px(0.03, 0.42, 0.97, 0.76)
+        roi_white = self.white_mask(img_bgr)[y0:y1, x0:x1]
+        raw: list[tuple[float, float, float, str]] = []
 
-    def detect_big_scissors(self, img_bgr):
-        """检测好友花园底部的大剪刀按钮，返回 (score, center)。"""
+        mask_paths = self.pool.list_group_paths("scissors_mask")
+        marker_scales = (0.85, 0.95, 1.00, 1.10, 1.25)
+        for sc in marker_scales:
+            for mp in mask_paths:
+                tpl = self.pool.get_scaled_from_path(mp, screen_w=w, scale=sc, mode="raw_gray")
+                if tpl is None:
+                    continue
+                th, tw = tpl.shape[:2]
+                if th < 4 or tw < 4 or roi_white.shape[0] < th or roi_white.shape[1] < tw:
+                    continue
+                try:
+                    res = cv2.matchTemplate(roi_white, tpl, cv2.TM_CCOEFF_NORMED)
+                except cv2.error:
+                    continue
+                work = res.copy()
+                rad = max(14, int(round(36 * sc * metrics.scale)))
+                while True:
+                    _, mx, _, loc = cv2.minMaxLoc(work)
+                    if not math.isfinite(mx) or mx < threshold:
+                        break
+                    cx = x0 + loc[0] + tw / 2.0
+                    cy = y0 + loc[1] + th / 2.0
+                    raw.append((float(mx), float(cx), float(cy), "mask"))
+                    cv2.circle(work, loc, rad, -1.0, -1)
+                    if len(raw) >= 40:
+                        break
+
+        if not raw:
+            # 兜底：使用彩色/灰度/边缘多模板 scissors_marker*
+            m_res = self.match_multi(
+                img_bgr,
+                group="scissors_marker",
+                region=(x0, y0, x1, y1),
+                scales=self.ui_scales,
+            )
+            if m_res.found and m_res.center is not None:
+                raw.append((float(m_res.score), float(m_res.center[0]), float(m_res.center[1]), m_res.mode))
+
+        min_dist = max(20.0, 45.0 * metrics.scale)
+        merged = self._nms(raw, min_dist)
+        return [
+            {"score": s, "x": int(round(x)), "y": int(round(y)), "mode": mode}
+            for s, x, y, mode in merged
+            if s >= threshold or mode in ("color", "gray", "edge")
+        ]
+
+    def match_big_scissors(self, img_bgr: np.ndarray) -> MatchResult:
+        """检测好友花园底部的大剪刀按钮（支持多模板多尺度与换皮降级）。"""
         h, w = img_bgr.shape[:2]
-        score, cx, cy = self.match(
-            img_bgr, self.big_scissors, (int(w * 0.20), int(h * 0.80), int(w * 0.80), h)
+        metrics = ScreenMetrics(w, h)
+        roi = metrics.bottom_band_roi(0.18, 0.82, top_dist_from_bottom_base=650, bottom_dist_from_bottom_base=0)
+        return self.match_multi(
+            img_bgr,
+            group="big_scissors",
+            region=roi,
+            scales=self.ui_scales,
+            color_threshold=max(self.color_threshold, 0.74),
         )
-        return score, (cx, cy) if cx is not None else None
 
-    def detect_active_card_center(self, img_bgr) -> int | None:
-        """底部好友卡片条中，当前选中卡片（暖色高亮）的水平中心。"""
+    def detect_big_scissors(self, img_bgr: np.ndarray):
+        """检测好友花园底部的大剪刀按钮，返回 (score, center) 保持向后兼容。"""
+        res = self.match_big_scissors(img_bgr)
+        if res.found and res.center is not None:
+            return float(res.score), res.center
+        return float(res.score), None
+
+    def detect_active_card_center(self, img_bgr: np.ndarray) -> int | None:
+        """底部好友卡片条中，当前选中卡片（暖色高亮）的水平中心（分辨率自适应）。"""
         h, w = img_bgr.shape[:2]
-        band = img_bgr[int(h * 0.86):int(h * 0.965), :, :].astype(np.float32)
-        b, g, r = band[..., 0], band[..., 1], band[..., 2]
+        metrics = ScreenMetrics(w, h)
+        bx0, by0, bx1, by1 = metrics.bottom_band_roi(
+            0.0, 1.0, top_dist_from_bottom_base=420, bottom_dist_from_bottom_base=90
+        )
+        band = img_bgr[by0:by1, bx0:bx1, :].astype(np.float32)
+        if band.size == 0:
+            return None
+        b, _g, r = band[..., 0], band[..., 1], band[..., 2]
         warm = (r - b).mean(axis=0)
-        warm = np.convolve(warm, np.ones(31) / 31, mode="same")
+        k = max(9, int(round(31 * metrics.scale)) | 1)
+        warm = np.convolve(warm, np.ones(k) / k, mode="same")
         cols = np.flatnonzero(warm > 12)
         if cols.size == 0:
             return None
-        # 合并卡片内部头像造成的间隙，取宽度合理的最长段
-        breaks = np.flatnonzero(np.diff(cols) > 80)
+        gap = max(20, int(round(80 * metrics.scale)))
+        min_w = max(50, int(round(140 * metrics.scale)))
+        max_w = max(min_w + 40, int(round(460 * metrics.scale)))
+        breaks = np.flatnonzero(np.diff(cols) > gap)
         runs = np.split(cols, breaks + 1)
-        runs = [run for run in runs if 140 <= (run[-1] - run[0]) <= 460]
+        runs = [run for run in runs if min_w <= (run[-1] - run[0]) <= max_w]
         if not runs:
             return None
         run = max(runs, key=lambda item: item[-1] - item[0])
         return int((run[0] + run[-1]) / 2)
 
-    def is_friend_garden(self, img_bgr, state: dict | None = None) -> bool:
+    def is_friend_garden(self, img_bgr: np.ndarray, state: dict | None = None) -> bool:
         state = state or self.detect_state(img_bgr)
         if state["garden"] or state["seedbar"] or state["basket"]:
             return False

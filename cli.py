@@ -1,8 +1,9 @@
-"""鸿蒙星空自动化命令行入口。"""
+"""鸿蒙星空自动化命令行入口（严格保持 --help / --check-hdc / --doctor 延迟导入，不强依赖 cv2）。"""
 from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from xingkong.config import (
     Config,
@@ -10,6 +11,8 @@ from xingkong.config import (
     MIN_KEEP_AWAKE_INTERVAL,
 )
 from xingkong.device import HdcDevice, format_duration_cn
+from xingkong.profiles import DeviceProfile, resolve_profile_arg
+from xingkong.templates import TEMPLATE_GROUPS, template_group_counts
 
 
 def _run_check_hdc(cfg: Config) -> int:
@@ -39,6 +42,60 @@ def _run_check_hdc(cfg: Config) -> int:
     return 0
 
 
+def _run_doctor(cfg: Config, profile_arg: str = "") -> int:
+    """运行环境、HDC、分辨率、设备档案、模板池与休眠策略一站式诊断（零 cv2 依赖）。"""
+    dev = HdcDevice(cfg.hdc_path, cfg.device)
+    res = dev.check_connection(cfg.device)
+    print("=== 鸿蒙星空自动化诊断 (--doctor) ===")
+    print(f"HDC 状态：{res.message} ({res.status.value})")
+    print(f"设备 ID：{res.serial or '无'}")
+    print(f"连接方式：{res.mode or '未知'}")
+    if res.detail:
+        print(f"状态详情：{res.detail}")
+
+    effective_serial = res.serial if res.ok and res.serial else cfg.device
+    pid, prof_path, _is_explicit = resolve_profile_arg(profile_arg or cfg.profile_id, serial=effective_serial)
+    prof_exists = prof_path.is_file()
+    profile = DeviceProfile.load(profile_path=prof_path)
+    prof_status = "已存在" if prof_exists else "未落盘（使用「一键校准向导」保存后生效）"
+    print(f"设备档案 ID：{pid}（{prof_status}）")
+    print(f"设备档案路径：{prof_path}")
+    if profile.calibrated_keys:
+        print(f"已校准点位：{', '.join(profile.calibrated_keys)}")
+
+    counts = template_group_counts(groups=TEMPLATE_GROUPS)
+    summary_parts = [f"{grp}={counts.get(grp, 0)}" for grp in TEMPLATE_GROUPS]
+    print("模板池统计：" + ", ".join(summary_parts))
+
+    if not res.ok:
+        print(f"实时屏幕分辨率：未连接设备（档案/默认值：{profile.screen_width}×{profile.screen_height}）")
+        return 1
+
+    size_info = dev.get_screen_size(
+        verified_serial=res.serial,
+        fallback=(profile.screen_width, profile.screen_height),
+    )
+    if size_info.ok:
+        print(f"实时屏幕分辨率：{size_info.width}×{size_info.height}（来源：{size_info.source}）")
+    else:
+        print(
+            f"实时屏幕分辨率：探测失败，回退 {size_info.width}×{size_info.height}（{size_info.message}）"
+        )
+
+    sleep_info = dev.get_sleep_timeout(verified_serial=res.serial)
+    if sleep_info.ok:
+        if sleep_info.never_sleep:
+            sleep_text = f"永不休眠/常亮（{sleep_info.raw_value}）"
+        else:
+            sleep_text = f"{format_duration_cn(int(sleep_info.timeout_seconds or 0))}（{sleep_info.raw_value}）"
+        print(f"手机休眠时间：{sleep_text}")
+        print(f"推荐保活间隔：{sleep_info.recommended_interval} 秒")
+    else:
+        print(f"手机休眠时间：读取失败（{sleep_info.message}）")
+        print(f"推荐保活间隔：{sleep_info.recommended_interval} 秒（回退默认值）")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="鸿蒙星空自动种植与收获助手")
     ap.add_argument("--once", action="store_true", help="只执行一轮：收获成熟并重新播种")
@@ -50,6 +107,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="检测 HDC 连接状态并读取手机休眠时间与推荐保活间隔（正常返回 0，异常返回非 0）",
     )
+    ap.add_argument(
+        "--doctor",
+        action="store_true",
+        help="输出 HDC 状态、实时物理分辨率、设备档案状态、模板池统计与休眠推荐间隔（正常返回 0，异常返回 1）",
+    )
+    ap.add_argument("--profile", default="", help="指定设备档案 ID（12 位哈希）或档案 JSON 文件路径")
     ap.add_argument("--device", default="", help="HDC 设备序列号（留空自动选择）")
     ap.add_argument("--crop", default="", help="要循环种植的作物名称，例如 黄色向日葵 / 彩色向日葵 / 白色初心蕊")
     ap.add_argument("--list-crops", action="store_true", help="列出内置作物及成熟时间")
@@ -93,6 +156,15 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config.load()
     if args.device:
         cfg.device = args.device
+    profile_path: Path | None = None
+    if args.profile:
+        pid, resolved_path, is_explicit = resolve_profile_arg(args.profile, serial=cfg.device)
+        if is_explicit:
+            profile_path = resolved_path
+        else:
+            cfg.profile_id = pid
+    if args.doctor:
+        return _run_doctor(cfg, profile_arg=args.profile)
     if args.check_hdc:
         return _run_check_hdc(cfg)
 
@@ -115,10 +187,15 @@ def main(argv: list[str] | None = None) -> int:
         cfg.keep_awake_interval = args.keep_awake_interval
     cfg.normalize()
 
-    # 延迟导入自动化引擎（依赖 cv2），避免 --help / --list-crops / --check-hdc 强依赖 OpenCV
+    # 延迟导入自动化引擎（依赖 cv2），避免 --help / --list-crops / --check-hdc / --doctor 强依赖 OpenCV
     from xingkong.engine import AutomationEngine
 
-    engine = AutomationEngine(cfg, log=print, on_status=lambda s: print(f"[状态] {s}"))
+    engine = AutomationEngine(
+        cfg,
+        log=print,
+        on_status=lambda s: print(f"[状态] {s}"),
+        profile_path=profile_path,
+    )
     if args.unlocked is not None:
         engine.unlocked_count = args.unlocked
 

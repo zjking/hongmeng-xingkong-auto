@@ -9,6 +9,7 @@ logs/
 shots/
 experiments/
 data/config.json
+data/profiles/
 *.lock
 *.tmp
 
