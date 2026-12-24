@@ -1,165 +1,231 @@
-# 鸿蒙星空自动化助手（自研版）
+<div align="center">
 
-针对 **HUAWEI Mate 80 Pro Max（HarmonyOS 7，1320×2848）** 实测开发的 Windows 端自动化工具。  
-通过 **HDC 直连手机**，不依赖固定种植坐标：用多尺度模板匹配识别成熟作物，用模板识别收获篮 / 种子栏 / 大剪刀面板，自动完成：
+# 🌌 鸿蒙星空自动化助手 (XingkongAuto)
 
-- **自家花园**：自动收获成熟作物 → 自动播种 20 块地 → 等待成熟 → 循环往复
-- **自定义作物**：下拉选择预设作物或输入自定义名称 + 成熟时间；内置黄色/彩色向日葵、白色/粉色初心蕊种子图标，其它作物可在界面采集一次种子图标后使用
-- **好友花园**：采集当前好友全部可采花；或自动巡游好友列表依次采集
-- 自动拉起鸿蒙星空、自动关闭弹层、运行日志与实时截图预览
+**HDC 直连 · 零 OCR · 零大模型 · 跨分辨率自适应 · 开箱即用的 HarmonyOS 鸿蒙星空全自动收种与好友巡游助手**
 
-> 不需要安装 StarFriendAssistant，也不需要配置 Tesseract OCR / 本地大模型。
+[![Release](https://img.shields.io/badge/Release-v0.4.0-2ea44f?style=flat-square&logo=github)](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.4.0)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/zjking/hongmeng-xingkong-auto/releases)
+[![HarmonyOS](https://img.shields.io/badge/HarmonyOS-HDC%20直连-000000?style=flat-square)](https://github.com/zjking/hongmeng-xingkong-auto)
+[![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![GUI](https://img.shields.io/badge/GUI-PySide6%206.9-41CD52?style=flat-square&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython-6/)
+[![Vision](https://img.shields.io/badge/Vision-OpenCV-5C3EE8?style=flat-square&logo=opencv&logoColor=white)](https://opencv.org/)
 
-## 使用截图
+<p>
+  <a href="#-核心特性">核心特性</a> •
+  <a href="#-快速开始">快速开始</a> •
+  <a href="#-命令行cli速查">CLI 速查</a> •
+  <a href="#-换机型--换皮肤兜底指南">校准与换皮</a> •
+  <a href="#-项目架构">项目架构</a> •
+  <a href="#-常见问题-faq">FAQ</a> •
+  <a href="#-版本更新摘要">更新日志</a>
+</p>
 
-![鸿蒙星空自动化助手界面截图](docs/screenshot-gui.png)
+</div>
 
-## 下载即用（Windows 免安装版）
+---
 
-前往 [Releases](https://github.com/zjking/hongmeng-xingkong-auto/releases) 下载最新的 `XingkongAuto-v*-Windows-x64.zip`：
+## 📸 界面预览
 
-1. 将压缩包**完整解压**到任意有写入权限的文件夹；
-2. 双击其中的 **`鸿蒙星空自动化助手.exe`** 即可使用；
-3. 已内置 Python 运行环境、PySide6、OpenCV、NumPy、Pillow 与 HDC 工具，**无需安装任何环境或依赖**；
-4. 首次运行会在程序目录自动创建 `data/config.json`、`logs/`、`shots/`。
+<div align="center">
+  <img src="docs/screenshot-gui.jpg" alt="鸿蒙星空自动化助手图形界面预览" width="90%" />
+  <br />
+  <sub>实机运行截图（已遮挡设备序列号与游戏昵称）：顶部 HDC 实时状态栏、休眠探测与保活参数、作物循环控制、手机实时画面预览与运行日志</sub>
+</div>
 
-## 仓库内容说明
+---
 
-- 已提交：程序源码、识别模板、`data/grid.json`（仅保留已解锁地块数等通用信息）、`bin/` 下的 HDC 工具（OpenHarmony 开源组件）、启动脚本、说明与 `docs/` 截图。
-- 已忽略（`.gitignore`）：`logs/`、`shots/`、`experiments/`、`data/config.json`（可能包含本机路径/设备序列号等个人信息）。
-- 首次运行会在本地自动生成 `data/config.json`；如需手动配置，复制 `xingkong/config.py` 的默认值即可。
+## ✨ 核心特性
 
-## 环境准备
+- **🚀 开箱即用，零重型依赖**  
+  Windows 免安装版内置 Python 运行环境、PySide6、OpenCV 与 `bin/hdc.exe`，解压即用；**不依赖 StarFriendAssistant、Tesseract OCR 或本地大模型**，轻快稳定。
+- **🌻 自家花园全自动收种 + 自定义作物**  
+  自动识别成熟作物 → 收获 → 播种 → 等待成熟 → 循环往复。内置 10 种常见预设作物（黄色/彩色向日葵、白色/粉色初心蕊已自带种子图标），其他或自定义作物在界面点一次 **「采集种子图标」** 即可识别播种；非向日葵作物采用**与外观无关的点地块探测**判断成熟/空地/生长中，通用稳健。
+- **🌙 智能防休眠 / 防锁屏保活**  
+  HarmonyOS 7 下通过 `hidumper` 只读探测系统 `ScreenOffTime` 休眠时间并自动换算推荐安全保活间隔（读取失败回退 `45s`，换算范围 `3s~300s`）；**仅在确认处于干净花园且等待成熟阶段**轻点天空安全点 `(1000, 700)`，严防弹层误触。
+- **🔌 HDC 连接状态实时监测**  
+  精准识别 **4 态**（`connected` / `no_device` / `offline_or_unauthorized` / `hdc_error`），结合轻量 `shell echo xk_ok` 探活与多设备 USB 优先顺延。GUI 顶部状态卡后台异步检测（空闲期 `5s` 轮询，运行期自动降频至 `20s`）。
+- **🤝 好友花园单采与自动巡游**  
+  支持采集当前所在好友花园的全部可采花，也支持自动进入好友列表依次巡游切换卡片采集（默认上限 23 位），完成后自动点 **「回家」** 返回本家花园。
+- **🛡️ v0.4.0 跨分辨率 / 抗缩放 / 换皮三重兜底**
+  1. **相对坐标 + 脱敏设备档案**：以 `metrics.py` 实现跨分辨率相对坐标换算，`profiles.py` 按设备标识 SHA256 前 12 位持久化脱敏档案 `data/profiles/<hash>.json`；预检读取物理分辨率，运行期零耗时复用截图尺寸。
+  2. **多模板池 + `Color → Gray → Edge` 三级降级匹配**：应对相机缩放、亮度变化与环境皮肤切换，命中率更高、误判更少。
+  3. **`L0–L4` 失败自愈状态机 + GUI 一键校准**：异常逐级恢复（轻重试 → 关弹层/回安全点 → 回花园 → 重拉元服务 → 告警停止），并内置 **一键校准向导** 与 **采图补模板**。
 
-- Windows 10/11 x64
-- Python 3.12（建议使用虚拟环境）
+---
+
+## 🚀 快速开始
+
+### 方式一：Windows 免安装包（推荐）
+
+前往 **[GitHub Releases](https://github.com/zjking/hongmeng-xingkong-auto/releases)** 下载最新 `XingkongAuto-v0.4.0-Windows-x64.zip`：
+
+1. **完整解压**压缩包到任意有写入权限的文件夹（切勿只复制 exe 或在压缩包内直接运行）。
+2. **手机开启 USB 调试（3 步）**：
+   - 手机 `设置 → 系统和更新 → 开发人员选项 → 打开 USB 调试`；
+   - 用 USB 数据线连接电脑并保持解锁亮屏；
+   - 首次连接在手机弹窗中点击 **「允许 / 始终允许」**。
+3. **启动使用**：双击 **`鸿蒙星空自动化助手.exe`**，确认顶部 HDC 状态为 **「● 已连接」**，选择循环作物与成熟时间，点击 **「▶ 开始自动循环」**。
+
+> 首次运行会在程序同级目录自动生成本地数据：`data/config.json`、`data/profiles/`、`logs/`、`shots/`（均已被 `.gitignore` 忽略）。
+
+### 方式二：源码运行
+
+环境要求：Windows 10/11 x64、Python 3.12。
 
 ```bat
+git clone https://github.com/zjking/hongmeng-xingkong-auto.git
+cd hongmeng-xingkong-auto
+
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+
+:: 启动图形界面（推荐）
+start_gui.bat
 ```
 
-依赖：Pillow、numpy、opencv-python-headless、PySide6-Essentials。
+核心依赖：`Pillow>=10`、`numpy>=1.24`、`opencv-python-headless>=4.8,<5.1`、`PySide6-Essentials==6.9.1`。
 
-## 目录结构
+---
 
-```text
-starfriend_auto/
-├─ app.py                 # PySide6 图形界面（推荐）
-├─ cli.py                 # 命令行入口
-├─ start_gui.bat          # 双击启动图形界面
-├─ run_loop.bat           # 双击后台命令行循环（带控制台）
-├─ scripts/build_release.py # 构建 Windows 免安装 zip 并上传 Releases
-├─ .github/workflows/release.yml # 推送 v* 标签时自动构建并发布 Release
-├─ bin/hdc.exe            # 随包 HDC 工具
-├─ assets/templates/      # 画面识别模板（花盘、收获篮、种子栏、小剪刀、大剪刀等）
-├─ assets/templates/crops/# 各种作物的种子栏图标模板
-├─ data/grid.json         # 设备校准信息（已解锁地块数=20）
-├─ data/config.json       # 参数配置（GUI 会自动保存，未纳入版本控制）
-├─ logs/assistant.log     # 运行日志（未纳入版本控制）
-└─ shots/                 # 最近截图，自动保留最近 120 张（未纳入版本控制）
-```
+## ⌨️ 命令行（CLI）速查
 
-## 使用方法
+> `--help`、`--list-crops`、`--check-hdc` 与 `--doctor` 均采用延迟导入，**即使没有安装 OpenCV / PySide6 也可独立运行**。  
+> 使用虚拟环境时，请将 `python` 替换为 `.venv\Scripts\python.exe`。
 
-### 图形界面（推荐）
-
-双击 `start_gui.bat`，打开「鸿蒙星空自动化助手」：
-
-1. 手机解锁，用 USB 连接电脑；**首次请确认手机上的 USB 调试授权弹窗**（允许 / 始终允许）。
-2. 选择「循环作物」和成熟时间（预设作物会自动填入推荐时间）。
-3. 点击 **「▶ 开始自动循环」**：
-   - 自动检测并收获当前成熟作物
-   - 自动打开种子栏并播种 20 块地
-   - 按「作物成熟时间」等待后再次收获，循环往复
-4. 其他按钮：
-   - **执行一轮**：只做一次「收获 + 播种」
-   - **采集种子图标**：为其它作物或自定义作物采集种子栏图标
-   - **采集当前好友**：手机当前停在好友花园时，自动采集该好友全部可采花
-   - **好友巡游采集**：自动进入好友列表 → 第一位好友 → 依次切换底部好友卡片采集 → 完成后点「回家」返回自己的花园（可设置巡游人数上限，默认 23 位）
-   - **■ 停止**：随时停止
-
-右侧显示手机当前画面预览，下方显示实时日志。
-
-### 命令行
+| 参数 | 说明 | 示例 |
+| --- | --- | --- |
+| `--doctor` | 一站式诊断：HDC 状态、实时分辨率、设备档案、模板池统计、休眠时间与推荐保活间隔 | `python cli.py --doctor` |
+| `--check-hdc` | 轻量检测 HDC 连接状态并读取手机休眠时间与推荐保活间隔（正常返回 `0`） | `python cli.py --check-hdc` |
+| `--profile` | 指定设备档案 ID（12 位哈希）或档案 JSON 文件路径 | `python cli.py --doctor --profile <id或路径>` |
+| `--loop` | 持续自动循环：收获 → 播种 → 等待成熟 | `python cli.py --loop` |
+| `--once` | 只执行一轮收获与播种 | `python cli.py --once` |
+| `--crop` | 指定循环作物名称（自动填充内置推荐成熟时间） | `python cli.py --loop --crop 彩色向日葵` |
+| `--list-crops` | 列出内置作物、成熟时间及是否已有种子图标模板 | `python cli.py --list-crops` |
+| `--keep-awake` / `--no-keep-awake` | 显式开启或关闭防休眠保活 | `python cli.py --loop --no-keep-awake` |
+| `--keep-awake-interval SEC` | 自定义防休眠保活点击间隔（秒，范围 `3~3600`） | `python cli.py --loop --keep-awake-interval 45` |
+| `--collect-friend` | 采集当前所在好友花园的全部可采花 | `python cli.py --collect-friend` |
+| `--tour-friends N` | 依次巡游最多 `N` 位好友并自动采集，完成后回家 | `python cli.py --tour-friends 23` |
+| `--maturity` / `--interval` / `--click-ms` | 手动覆盖成熟秒数 / 轮询秒数 / 连点间隔毫秒 | `python cli.py --loop --maturity 180 --interval 10` |
+| `--unlocked` / `--device` | 覆盖已解锁地块数 / 指定 HDC 设备序列号 | `python cli.py --once --unlocked 20` |
 
 ```bat
-:: 持续自动循环（收获→播种→等待成熟）
-python cli.py --loop
+:: 推荐首次上手先做一次全链路诊断
+python cli.py --doctor
 
-:: 指定作物运行（成熟时间自动按内置表填充）
-python cli.py --loop --crop 彩色向日葵
+:: 指定彩色向日葵并自定义保活间隔持续挂机
+python cli.py --loop --crop 彩色向日葵 --keep-awake --keep-awake-interval 60
+
+:: 仅执行一轮白色初心蕊收种
 python cli.py --once --crop 白色初心蕊
-
-:: 查看内置作物列表
-python cli.py --list-crops
-
-:: 只执行一轮
-python cli.py --once
-
-:: 采集当前所在好友花园
-python cli.py --collect-friend
-
-:: 巡游最多 23 位好友采集
-python cli.py --tour-friends 23
 ```
 
-> 使用虚拟环境时，把上面的 `python` 换成 `.venv\Scripts\python.exe`。
+---
 
-可选参数：`--crop 作物名`、`--maturity 60`（成熟秒数）、`--interval 10`（轮询秒数）、`--click-ms 850`（点击间隔毫秒）、`--unlocked 20`（已解锁地块数）、`--device <HDC序列号>`。
+## 🎨 换机型 / 换皮肤兜底指南
 
-## 自定义要种植的植物
+默认坐标与基准模板基于 **HUAWEI Mate 80 Pro Max（HarmonyOS 7，1320×2848）** 实测。若更换不同分辨率手机或游戏内切换新环境皮肤导致按钮/UI 识别不稳定，可直接在 GUI 自助完成适配：
 
-界面「种植参数 → 循环作物」下拉框可选择预设作物（黄色向日葵 / 彩色向日葵 / 白色初心蕊 / 粉色初心蕊 / 粉色筑梦花 / 蓝色筑梦花 / 紫色听海铃 / 蓝色听海铃 / 珊瑚星云球 / 彩色星云球），也可以直接输入任意自定义作物名，并手动填写成熟时间（秒）。
+1. **一键校准向导**：按提示在手机实时画面上依次点选关键点位（如天空安全点、好友按钮、拜访、回家、卡片条等），自动按相对坐标写入脱敏设备档案 `data/profiles/<sha256前12位>.json`，不污染源码、不覆盖默认模板。
+2. **采图补模板**：当新皮肤导致「好友按钮 / 收获篮 / 种子栏 / 小剪刀 / 大剪刀」匹配分数偏低时，直接截取新皮肤对应区域加入多模板池，即刻生效，与 `Color → Gray → Edge` 三级降级协同兜底。
+3. **自定义作物图标**：选择作物后点击 **「采集种子图标」** → 手机打开底部种子栏 → 在弹窗中点击目标图标中心，即可保存到 `assets/templates/crops/`。
 
-- **已内置种子图标的作物**：黄色向日葵、彩色向日葵、白色初心蕊、粉色初心蕊，选好后直接开始即可，程序会在种子栏自动定位对应图标并播种。
-- **其它作物或自定义作物**：先点「采集种子图标」——
-  1. 在手机点击一块空地，让底部种子栏出现并显示目标作物图标；
-  2. 在电脑弹窗截图中点击该作物图标的中心；
-  3. 程序保存该作物的种子图标模板后，即可自动识别并播种（种子栏滚动后也能自动滑动查找）。
-- **成熟识别方式**：
-  - 黄色向日葵：使用花盘模板视觉识别（支持相机缩放后的多尺度识别）；
-  - 其它作物：与外观无关——程序会点一下地块，通过弹出的是「收获篮 / 种子栏 / 倒计时」来判断成熟、空地或生长中，再决定收获或等待。
-- 成熟时间参考：黄色向日葵 60 秒、彩色向日葵 180 秒、白色/粉色初心蕊 900 秒、粉色/蓝色筑梦花 1800 秒、紫色/蓝色听海铃 3600 秒、珊瑚/彩色星云球 7200 秒（以游戏实际为准，可在界面修改）。
+---
 
-## 实测记录（2026-12-20）
+## 🏗️ 项目架构
 
-- 自家花园：连续多轮 **20 块成熟向日葵收获 → 20 块播种 → 约 60 秒成熟** 自动循环成功。
-- 自定义作物：彩色向日葵 **播种 20 块 → 成熟收获 20 块 → 再次播种 20 块** 完整循环成功。
-- 视图自适应：游戏内镜头缩放（约 1.3×）与平移不影响固定 UI 识别；向日葵花盘支持多尺度匹配；其它作物用点地块探测。
-- 环境皮肤兼容：自家花园页面通过 `friend_button*.png` 多皮肤模板识别，关闭弹层使用上方天空安全点，更换环境皮肤后仍可正常识别地块与种植。
-- 好友花园：单个好友 20 朵全部采集；巡游 2 位好友分别采集 20 朵 / 16 朵后自动返回本家花园。
-- 好友采集的「修剪次数」按游戏实际次数递增（如 0→20→36→…→70/200）。
+```text
+hongmeng-xingkong-auto/
+├─ app.py                          # PySide6 图形界面（状态卡、校准向导、采图补模板、实时预览）
+├─ cli.py                          # 命令行入口（延迟导入，支持无 OpenCV 诊断）
+├─ start_gui.bat                   # 双击启动 GUI（优先 .venv / venv / PATH）
+├─ run_loop.bat                    # 双击启动 CLI 循环
+├─ requirements.txt                # Python 依赖清单
+├─ xingkong/                       # 核心自动化模块
+│  ├─ __init__.py                  # 版本号（当前 0.4.0）
+│  ├─ config.py                    # 路径、默认参数、配置读写与迁移
+│  ├─ device.py                    # HDC 连接 4 态检测、截图、触控、休眠探测与分辨率预检
+│  ├─ vision.py                    # 多尺度/三级降级模板匹配、页面状态、成熟花、好友标记
+│  ├─ crops.py                     # 内置作物目录与种子图标模板管理
+│  ├─ metrics.py                   # [v0.4.0] 跨分辨率相对坐标换算与基准缩放
+│  ├─ profiles.py                  # [v0.4.0] 脱敏设备档案读写与旧配置迁移
+│  ├─ templates.py                 # [v0.4.0] 多模板池管理与抗缩放/换皮匹配辅助
+│  ├─ recovery.py                  # [v0.4.0] L0–L4 失败自愈状态机
+│  └─ engine.py                    # 自动化主循环、收获、播种、保活、好友巡游
+├─ assets/templates/               # 固定 UI、多皮肤好友按钮与作物种子模板池
+├─ bin/hdc.exe                     # 随包 OpenHarmony HDC 工具
+├─ data/grid.json                  # 通用基准地块信息（已解锁地块数=20）
+├─ scripts/build_release.py        # 构建 Windows 免安装 zip 并可选上传 Release
+├─ .github/workflows/release.yml   # 推送 v* 标签时自动构建并发布 Windows Release
+└─ docs/screenshot-gui.jpg         # GUI 实机预览图（已脱敏）
+```
 
-## 构建与发布
+> 运行期自动生成且已被 `.gitignore` 忽略：`data/config.json`、`data/profiles/`、`logs/`、`shots/`、`experiments/`。
+
+---
+
+## ❓ 常见问题 (FAQ)
+
+<details>
+<summary><b>1. 挂机等待作物成熟时手机自动息屏 / 锁屏怎么办？</b></summary>
+
+程序默认开启防休眠保活（`keep_awake_enabled: true`），并会自动只读探测 HarmonyOS 系统的 `ScreenOffTime` 计算安全间隔（也可点击 GUI 的 **「读取休眠并填充」** 或通过 `--keep-awake-interval` 自定义）。等待成熟期间，仅在确认画面为干净花园时轻点天空安全点 `(1000, 700)`。如系统锁屏密码策略特殊或读取失败，可适当调小保活间隔（下限 `3s`）。
+</details>
+
+<details>
+<summary><b>2. 提示未检测到手机 / offline / unauthorized 怎么办？</b></summary>
+
+- 检查 USB 数据线是否支持数据传输、手机是否已解锁并打开「USB 调试」；
+- 首次连接请在手机上点 **「允许 / 始终允许」**；
+- 在终端运行 `python cli.py --check-hdc` 或 `bin\hdc.exe list targets -v` 查看状态；
+- 必要时拔插数据线或执行 `bin\hdc.exe reconnect <设备序列号>` 后重试。
+</details>
+
+<details>
+<summary><b>3. 更换手机分辨率或游戏换皮肤后识别不到按钮怎么办？</b></summary>
+
+`v0.4.0` 已支持相对坐标换算、多模板池与 `Color → Gray → Edge` 三级降级匹配。如仍提示识别不稳定，可在 GUI 中依次使用 **「一键校准向导」**（生成当前设备的相对坐标档案）与 **「采图补模板」**（将新皮肤按钮加入模板池）。注：鸿蒙星空元服务核心游戏区域为单 Canvas 渲染，`dumpLayout` 无语义节点，因此继续采用多模板视觉 + 相对坐标方案。
+</details>
+
+<details>
+<summary><b>4. 隐私与本地脱敏说明：会泄露我的设备序列号或游戏信息吗？</b></summary>
+
+- 日志输出中已对设备序列号做脱敏处理；
+- 设备校准档案以设备标识 **SHA256 前 12 位** 命名存储于本地 `data/profiles/<hash>.json`；
+- `.gitignore` 已默认忽略 `data/config.json`、`data/profiles/`、`logs/`、`shots/` 与 `experiments/`，避免个人截图、好友信息与本机配置被误提交。对外分享日志或截图前仍建议二次核查画面中的昵称等敏感区域。
+</details>
+
+---
+
+## 📋 版本更新摘要
+
+- **[v0.4.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.4.0)**（2026-12-24）  
+  新增 `metrics.py`、`profiles.py`、`templates.py`、`recovery.py`：跨分辨率相对坐标与脱敏设备档案、多模板池与 `Color → Gray → Edge` 三级抗缩放/换皮降级、`L0–L4` 失败自愈状态机、GUI 一键校准向导与采图补模板、CLI `--doctor` / `--profile` 及日志序列号脱敏。
+- **[v0.3.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.3.0)**（2026-12-24）  
+  新增防休眠保活（自动只读探测 HarmonyOS 休眠时间并换算安全间隔）、HDC 连接状态 4 态实时检测（GUI 状态卡后台异步轮询，空闲 `5s` / 运行 `20s` 降频）、CLI `--check-hdc` / `--keep-awake` / `--no-keep-awake` / `--keep-awake-interval`。
+- **[v0.2.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.2.0)**（2026-12-20）  
+  支持 PyInstaller Windows 免安装打包，新增 Release 构建脚本与 GitHub Actions 自动发布；兼容多环境皮肤与天空安全点 `(1000, 700)`；支持自定义循环作物与种子图标采集。
+
+---
+
+## 🛠️ 本地构建与发布
 
 ```bat
 python -m pip install -r requirements.txt pyinstaller
 
-:: 仅本地构建 Windows 免安装 zip（输出到 dist/releases/）
+:: 仅本地构建 Windows 免安装 zip（输出至 dist/releases/）
 python scripts/build_release.py
 
-:: 构建并上传到 GitHub Releases（标签为 v{版本号}）
+:: 构建并上传至 GitHub Releases
 python scripts/build_release.py --upload
 ```
 
-版本号位于 `xingkong/__init__.py`。推送 `v*` 标签（如 `v0.2.0`）时，GitHub Actions 会自动在 Windows 环境构建 zip 并创建/更新 Release。
+版本号位于 `xingkong/__init__.py`。推送 `v*` 标签（如 `v0.4.0`）时，GitHub Actions 会自动在 Windows 环境构建免安装 zip 并创建/更新对应 Release。
 
-## 注意事项
+---
 
-- 手机需保持**解锁亮屏**并停留在鸿蒙星空；锁屏会导致停止（日志会提示）。
-- 模拟点击期间请勿手动操作手机，避免打断自动流程。
-- 自家循环按 `已解锁地块数 = 20` 配置；如果解锁了新地块，请在界面里修改该数值。
-- 黄色向日葵使用视觉花盘模板；其它作物使用与外观无关的地块探测，无需额外采集成熟模板。
-- 好友花园的固定 UI 按钮坐标（好友、拜访、回家、底部卡片）基于 1320×2848 分辨率实测，其它分辨率需调整 `xingkong/config.py` 中的坐标。
+## ⚠️ 免责声明
 
-## 故障排查
-
-| 现象 | 处理 |
-| --- | --- |
-| 提示未检测到手机 | 检查 USB 线/接口，`bin\hdc.exe list targets -v` 应显示 `Connected`；手机解锁并确认调试授权弹窗 |
-| 提示未授权 | 手机上点「允许」；必要时执行 `bin\hdc.exe reconnect <设备序列号>` |
-| 提示不在花园页面 | 解锁手机并手动点回自己的花园；程序也会自动尝试拉起鸿蒙星空 |
-| 提示未配置种子图标 | 在界面选择对应作物后点击「采集种子图标」，手机先打开底部种子栏并点击目标图标中心 |
-| 好友巡游切换失败 | 确认在好友花园界面且底部好友卡片条可见；点击日志中的截图路径查看当前画面 |
-| 需要重新连接 | 停止后重新点击「开始自动循环」即可 |
+- 本项目仅供学习、研究与个人自动化效率探索使用，使用前请确认符合相关应用的服务条款与规则。
+- 程序通过 HDC 模拟触控，运行期间请保持手机解锁亮屏并勿手动抢占操作。
+- 开发者不对因使用本工具导致的账号风险、数据异常或其他损失承担责任。
