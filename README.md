@@ -2,7 +2,7 @@
 
 # 🌌 鸿蒙星空自动化助手 (XingkongAuto)
 
-**HDC 直连 · 零 OCR · 零大模型 · 跨分辨率自适应 · 开箱即用的 HarmonyOS 鸿蒙星空全自动收种与好友巡游助手**
+**HDC 直连 · 跨分辨率自适应 · 解压即用 · 轻快稳定的 HarmonyOS 鸿蒙星空全自动收种与好友巡游助手**
 
 [![Release](https://img.shields.io/badge/Release-v0.4.0-2ea44f?style=flat-square&logo=github)](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.4.0)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/zjking/hongmeng-xingkong-auto/releases)
@@ -37,8 +37,8 @@
 
 ## ✨ 核心特性
 
-- **🚀 开箱即用，零重型依赖**  
-  Windows 免安装版内置 Python 运行环境、PySide6、OpenCV 与 `bin/hdc.exe`，解压即用；**不依赖 StarFriendAssistant、Tesseract OCR 或本地大模型**，轻快稳定。
+- **🚀 开箱即用，轻快稳定**  
+  Windows 免安装版内置 Python 运行环境、PySide6、OpenCV 与 `bin/hdc.exe`，解压即用，无需额外安装环境或依赖。
 - **🌻 自家花园全自动收种 + 自定义作物**  
   自动识别成熟作物 → 收获 → 播种 → 等待成熟 → 循环往复。内置 10 种常见预设作物（黄色/彩色向日葵、白色/粉色初心蕊已自带种子图标），其他或自定义作物在界面点一次 **「采集种子图标」** 即可识别播种；非向日葵作物采用**与外观无关的点地块探测**判断成熟/空地/生长中，通用稳健。
 - **🌙 智能防休眠 / 防锁屏保活**  
