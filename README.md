@@ -39,23 +39,19 @@
 
 - **🚀 开箱即用，轻快稳定**  
   Windows 免安装版内置 Python 运行环境、PySide6、OpenCV 与 `bin/hdc.exe`，解压即用，无需额外安装环境或依赖。
+  
 - **🌻 自家花园全自动收种 + 18 种内置预设作物**  
-  自动识别成熟作物 → 收获 → 播种 → 等待成熟 → 循环往复。**内置 18 种预设作物**：前 12 种已预置种子图标（黄/彩向日葵、白/粉初心蕊、粉/蓝筑梦花、紫/蓝听海铃、珊瑚/彩色星云球、黄/红时光珀，成熟时间 1 分钟~180 分钟），**新增 #13–#18 草莓毛茸茸、芋泥毛绒绒、霞汐水晶莲、鎏金水晶莲、桃汐发条葵、绮幻发条葵共 6 种 240 分钟作物**，支持在 GUI 一键采集图标后使用；成熟时间上限放宽至 **86400 秒 / 24 小时**，并支持**同系双色防混淆匹配加固**。非向日葵作物采用**与外观无关的点地块探测**判断成熟/空地/生长中，通用稳健。
-- **🔄 底部版本号展示与 4 层安全 HTTPS 自动更新检测**  
-  GUI 底部新增当前版本号展示，启动时后台静默执行 **4 层安全 HTTPS 顺延检测**（GitHub API → GitHub Redirect → jsDelivr → 官方版本清单），发现新版本时点击 **「有新版本」** 即可跳转下载页。
+  自动识别成熟作物 → 收获 → 播种 → 等待成熟 → 循环往复。**内置 18 种预设作物**：前 12 种已预置种子图标（黄/彩向日葵、白/粉初心蕊、粉/蓝筑梦花、紫/蓝听海铃、珊瑚/彩色星云球、黄/红时光珀，成熟时间 1 分钟~180 分钟）
+
 - **🌙 智能防休眠 / 防锁屏保活**  
   HarmonyOS 7 下通过 `hidumper` 只读探测系统 `ScreenOffTime` 休眠时间并自动换算推荐安全保活间隔（读取失败回退 `45s`，换算范围 `3s~300s`）；**仅在确认处于干净花园且等待成熟阶段**轻点天空安全点 `(1000, 700)`，严防弹层误触。
-- **🔌 HDC 无线调试（TCP/IP）+ 三模实时监测**  
-  支持 **自动 / USB / 无线（TCP/IP）** 三种连接模式；精准识别 **4 态**（`connected` / `no_device` / `offline_or_unauthorized` / `hdc_error`），结合轻量 `shell echo xk_ok` 探活与多设备 USB 优先顺延。GUI 顶部状态卡后台异步检测（空闲期 `5s` 轮询，运行期自动降频至 `20s`），界面底部提供公众号悬停二维码浮层。
-- **🖼️ 一键【获取最新画面】异步刷新**  
-  手机实时画面区新增 **「获取最新画面」** 按钮，后台异步抓帧刷新预览（不阻塞界面、不污染日志与常规循环状态）。
+
+
+
 - **🤝 好友花园单采与自动巡游**  
   支持采集当前所在好友花园的全部可采花，也支持自动进入好友列表依次巡游切换卡片采集（默认上限 23 位），完成后自动点 **「回家」** 返回本家花园。
-- **🛡️ v0.4.0 跨分辨率 / 抗缩放 / 换皮三重兜底**
-  1. **相对坐标 + 脱敏设备档案**：以 `metrics.py` 实现跨分辨率相对坐标换算，`profiles.py` 按设备标识 SHA256 前 12 位持久化脱敏档案 `data/profiles/<hash>.json`；预检读取物理分辨率，运行期零耗时复用截图尺寸。
-  2. **多模板池 + `Color → Gray → Edge` 三级降级匹配**：应对相机缩放、亮度变化与环境皮肤切换，命中率更高、误判更少。
-  3. **`L0–L4` 失败自愈状态机 + GUI 一键校准**：异常逐级恢复（轻重试 → 关弹层/回安全点 → 回花园 → 重拉元服务 → 告警停止），并内置 **一键校准向导** 与 **采图补模板**。
 
+  
 ---
 
 ## 🚀 快速开始
@@ -71,7 +67,7 @@
    - 首次连接在手机弹窗中点击 **「允许 / 始终允许」**；如需无线调试，可在界面选择 **「无线调试（TCP/IP）」** 并填入手机显示的 `HOST:PORT` 连接（无需长期插线）。
 3. **启动使用**：双击 **`鸿蒙星空自动化助手.exe`**，确认顶部 HDC 状态为 **「● 已连接」**，选择循环作物与成熟时间，点击 **「▶ 开始自动循环」**。
 
-> 首次运行会在程序同级目录自动生成本地数据：`data/config.json`、`data/profiles/`、`logs/`、`shots/`（均已被 `.gitignore` 忽略）。
+> 首次运行会在程序同级目录自动生成本地数据：`data/config.json`、`data/profiles/`、`logs/`、`shots/`。
 
 ### 方式二：源码运行
 
@@ -168,7 +164,6 @@ hongmeng-xingkong-auto/
 └─ docs/screenshot-gui.jpg         # GUI 实机预览图（已脱敏）
 ```
 
-> 运行期自动生成且已被 `.gitignore` 忽略：`data/config.json`、`data/profiles/`、`logs/`、`shots/`、`experiments/`。
 
 ---
 
@@ -200,27 +195,10 @@ hongmeng-xingkong-auto/
 
 - 日志输出中已对设备序列号做脱敏处理；
 - 设备校准档案以设备标识 **SHA256 前 12 位** 命名存储于本地 `data/profiles/<hash>.json`；
-- `.gitignore` 已默认忽略 `data/config.json`、`data/profiles/`、`logs/`、`shots/` 与 `experiments/`，避免个人截图、好友信息与本机配置被误提交。对外分享日志或截图前仍建议二次核查画面中的昵称等敏感区域。
 </details>
 
 ---
 
-## 📋 版本更新摘要
-
-- **[v0.6.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.6.0)**（2026-12-25）  
-  新增 GUI 底部版本号展示与 `xingkong/updater.py` **4 层安全 HTTPS 自动更新检测**（启动静默检查，发现新版本可点击「有新版本」跳转下载页）；预设作物扩至 **18 种**（新增 #13–#18 草莓毛茸茸、芋泥毛绒绒、霞汐水晶莲、鎏金水晶莲、桃汐发条葵、绮幻发条葵共 6 种 240 分钟作物，支持 GUI 一键采集图标）。
-- **[v0.5.1](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.5.1)**（2026-12-25）  
-  补齐 8 种新种子图标，**内置 12 种作物全部预置种子图标**（黄/彩向日葵、白/粉初心蕊、粉/蓝筑梦花、紫/蓝听海铃、珊瑚/彩色星云球、黄/红时光珀，成熟时间覆盖 1 分钟~180 分钟）；成熟时间上限放宽至 `86400` 秒（24 小时）；加固 `vision.py` 同系双色防混淆匹配与输入边界防御。
-- **[v0.5.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.5.0)**（2026-12-25）  
-  新增手机实时画面 **「获取最新画面」** 一键异步刷新、**HDC 无线调试（TCP/IP）** 自动/USB/无线三模连接及 CLI `--connection-mode` / `--wireless` 参数、连接状态竞争保护与序列号/地址脱敏、GUI 底部公众号悬停二维码浮层。
-- **[v0.4.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.4.0)**（2026-12-24）  
-  新增 `metrics.py`、`profiles.py`、`templates.py`、`recovery.py`：跨分辨率相对坐标与脱敏设备档案、多模板池与 `Color → Gray → Edge` 三级抗缩放/换皮降级、`L0–L4` 失败自愈状态机、GUI 一键校准向导与采图补模板、CLI `--doctor` / `--profile` 及日志序列号脱敏。
-- **[v0.3.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.3.0)**（2026-12-24）  
-  新增防休眠保活（自动只读探测 HarmonyOS 休眠时间并换算安全间隔）、HDC 连接状态 4 态实时检测（GUI 状态卡后台异步轮询，空闲 `5s` / 运行 `20s` 降频）、CLI `--check-hdc` / `--keep-awake` / `--no-keep-awake` / `--keep-awake-interval`。
-- **[v0.2.0](https://github.com/zjking/hongmeng-xingkong-auto/releases/tag/v0.2.0)**（2026-12-20）  
-  支持 PyInstaller Windows 免安装打包，新增 Release 构建脚本与 GitHub Actions 自动发布；兼容多环境皮肤与天空安全点 `(1000, 700)`；支持自定义循环作物与种子图标采集。
-
----
 
 ## 🛠️ 本地构建与发布
 
@@ -233,8 +211,6 @@ python scripts/build_release.py
 :: 构建并上传至 GitHub Releases
 python scripts/build_release.py --upload
 ```
-
-版本号位于 `xingkong/__init__.py`。推送 `v*` 标签（如 `v0.6.0`）时，GitHub Actions 会自动在 Windows 环境构建免安装 zip 并创建/更新对应 Release。
 
 ---
 
