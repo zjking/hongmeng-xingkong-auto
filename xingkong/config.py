@@ -9,6 +9,8 @@ import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .updater import validate_download_url
+
 # 开发环境：项目根目录；PyInstaller 打包后：exe 所在目录（assets/bin/data 与 exe 同级）
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
@@ -232,6 +234,15 @@ def coerce_wireless_port(value: object, default: int = 0) -> int:
     return parsed if parsed is not None else default
 
 
+def coerce_update_manifest_url(value: object) -> str:
+    """校验自定义更新清单 URL，仅允许合法 https:// 地址，非法或空值回退空串（使用默认地址）。"""
+    if not isinstance(value, str):
+        return ""
+    if not value:
+        return ""
+    return value if validate_download_url(value) else ""
+
+
 def filter_prefer_device(device: object, connection_mode: object, wireless_endpoint: str = "") -> str:
     """按当前连接模式过滤冲突的 prefer 设备标识，避免 USB/无线切换时旧配置互相卡死。"""
     raw = "" if device is None else str(device).strip()
@@ -289,6 +300,9 @@ class Config:
     friend_card_step: int = 293
     # 自行标定的地块网格（4 列 x 6 行，前 N 行为已解锁）
     grid_path: str = str(DATA_DIR / "grid.json")
+    # 启动自动更新检测开关与自定义更新清单 URL（空串使用默认地址）
+    check_updates_on_startup: bool = True
+    update_manifest_url: str = ""
 
     def __post_init__(self) -> None:
         self.normalize()
@@ -346,6 +360,8 @@ class Config:
         self.friend_card_step = _coerce_int(self.friend_card_step, 293, 1)
         grid_str = "" if self.grid_path is None else str(self.grid_path).strip()
         self.grid_path = grid_str or str(DATA_DIR / "grid.json")
+        self.check_updates_on_startup = _coerce_bool(self.check_updates_on_startup, True)
+        self.update_manifest_url = coerce_update_manifest_url(self.update_manifest_url)
 
     def wireless_endpoint(self) -> str:
         """返回合法的 `host:port` 无线调试地址，未完整配置或端口非法时返回空串。"""

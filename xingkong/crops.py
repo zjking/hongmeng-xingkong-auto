@@ -21,6 +21,12 @@ PRESET_CROPS: list[tuple[str, int]] = [
     ("彩色星云球", 7200),
     ("黄色时光珀", 10800),
     ("红色时光珀", 10800),
+    ("草莓毛茸茸", 14400),
+    ("芋泥毛绒绒", 14400),
+    ("霞汐水晶莲", 14400),
+    ("鎏金水晶莲", 14400),
+    ("桃汐发条葵", 14400),
+    ("绮幻发条葵", 14400),
 ]
 
 # 有成熟外观模板的作物可以使用“视觉识别成熟”快速路径；
@@ -38,6 +44,12 @@ PRESET_SLUGS = {
     "彩色星云球": "seed_colorful_xingyunqiu",
     "黄色时光珀": "seed_yellow_shiguangpo",
     "红色时光珀": "seed_red_shiguangpo",
+    "草莓毛茸茸": "seed_strawberry_maorongrong",
+    "芋泥毛绒绒": "seed_taro_maorongrong",
+    "霞汐水晶莲": "seed_xiaxi_shuijinglian",
+    "鎏金水晶莲": "seed_liujin_shuijinglian",
+    "桃汐发条葵": "seed_taoxi_fatiaokui",
+    "绮幻发条葵": "seed_qihuan_fatiaokui",
 }
 MATURE_TEMPLATES = {
     "黄色向日葵": "flower_head.png",

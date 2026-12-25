@@ -8,8 +8,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QObject, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QRect, QObject, QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -65,6 +65,14 @@ from xingkong.templates import (
     TEMPLATE_GROUP_LABELS,
     save_custom_template,
 )
+from xingkong.updater import (
+    DEFAULT_DOWNLOAD_URL,
+    DEFAULT_VERSION_JSON_URL,
+    UpdateCheckResult,
+    check_for_update,
+    resolve_download_url,
+    validate_download_url,
+)
 
 
 STYLE = """
@@ -88,6 +96,9 @@ QLineEdit:disabled, QComboBox:disabled { background: #ecf0f3; color: #7d8b96; }
 QFrame#footerBar { background: #edf4f8; border: 1px solid #dbe6ee; border-radius: 10px; }
 QLabel#wechatLink { color: #1f8a70; font-weight: 700; text-decoration: underline; }
 QLabel#wechatLink:hover { color: #156d58; }
+QLabel#versionLabel { color: #5f7483; font-size: 12px; font-weight: 600; }
+QLabel#updateBadge { background: #fff1e6; color: #d9480f; border: 1px solid #ffc078; border-radius: 9px; padding: 1px 8px; margin-left: 6px; font-size: 11px; font-weight: 700; }
+QLabel#updateBadge:hover { background: #ffe3cc; color: #b43b0b; border-color: #ffa94d; }
 QPlainTextEdit { background: #0f1c24; color: #d5e4ec; border-radius: 8px; border: none; padding: 8px; font-family: Consolas, "Microsoft YaHei UI"; font-size: 12px; }
 QCheckBox { spacing: 6px; }
 """
@@ -929,6 +940,7 @@ class ProbeSignals(QObject):
     snapshot_failed = Signal(str)
     wireless_connected = Signal(object, object, object, object, str, int)
     wireless_disconnected = Signal(object, object, int)
+    update_checked = Signal(object)
 
 
 HDC_CHECK_IDLE_MS = 5000
@@ -1003,6 +1015,9 @@ class MainWindow(QMainWindow):
         self._sleep_probing = False
         self._snapshot_fetching = False
         self._wireless_busy = False
+        self._update_checking = False
+        self._update_result: UpdateCheckResult | None = None
+        self._update_download_url: str = DEFAULT_DOWNLOAD_URL
         self._hdc_probe_gen: int = 0
         self._last_hdc_status: HdcStatus | None = None
         self._last_connected_serial: str = ""
@@ -1026,6 +1041,7 @@ class MainWindow(QMainWindow):
         self._probe_signals.snapshot_failed.connect(self._on_snapshot_failed)
         self._probe_signals.wireless_connected.connect(self._on_wireless_connected)
         self._probe_signals.wireless_disconnected.connect(self._on_wireless_disconnected)
+        self._probe_signals.update_checked.connect(self._on_update_checked)
         self._build_ui()
         self._load_config_into_ui()
         self._load_recent_log()
@@ -1037,6 +1053,12 @@ class MainWindow(QMainWindow):
         self._hdc_timer.timeout.connect(self._on_hdc_timer_tick)
         self._hdc_timer.start(HDC_CHECK_IDLE_MS)
         self._start_initial_probe()
+        self._update_timer = QTimer(self)
+        self._update_timer.setSingleShot(True)
+        self._update_timer.setInterval(1000)
+        self._update_timer.timeout.connect(self._trigger_update_check)
+        if self.cfg.check_updates_on_startup:
+            self._update_timer.start()
 
     @staticmethod
     def _config_has_key(key: str) -> bool:
@@ -1300,13 +1322,12 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(self.preview, 1)
         body.addWidget(right_card, 2)
 
-        # 底部全局公众号页脚条
+        # 底部全局页脚条（左：公众号引导与二维码浮层；右：当前版本号与更新提示胶囊）
         self.footer_bar = QFrame()
         self.footer_bar.setObjectName("footerBar")
         footer_layout = QHBoxLayout(self.footer_bar)
         footer_layout.setContentsMargins(14, 6, 14, 6)
         footer_layout.setSpacing(2)
-        footer_layout.addStretch(1)
         self.lbl_wechat_prefix = QLabel("关注微信公众号：")
         self.lbl_wechat_prefix.setStyleSheet("color: #4a5c68; font-size: 12px;")
         self.lbl_wechat_link = HoverClickableLabel("我要去买")
@@ -1321,6 +1342,14 @@ class MainWindow(QMainWindow):
         footer_layout.addWidget(self.lbl_wechat_link)
         footer_layout.addWidget(self.lbl_wechat_suffix)
         footer_layout.addStretch(1)
+        self.lbl_version = QLabel(f"v{__version__}")
+        self.lbl_version.setObjectName("versionLabel")
+        self.lbl_version.setToolTip(f"当前版本：v{__version__}")
+        footer_layout.addWidget(self.lbl_version)
+        self.lbl_update_badge = HoverClickableLabel("有新版本")
+        self.lbl_update_badge.setObjectName("updateBadge")
+        self.lbl_update_badge.setVisible(False)
+        footer_layout.addWidget(self.lbl_update_badge)
         root.addWidget(self.footer_bar)
 
         self.setCentralWidget(central)
@@ -1347,6 +1376,7 @@ class MainWindow(QMainWindow):
         self.lbl_wechat_link.hovered_in.connect(self._on_wechat_hover_in)
         self.lbl_wechat_link.hovered_out.connect(self._on_wechat_hover_out)
         self.lbl_wechat_link.clicked.connect(self._on_wechat_clicked)
+        self.lbl_update_badge.clicked.connect(self._on_update_badge_clicked)
 
     def _update_profile_and_resolution_chips(
         self,
@@ -1497,6 +1527,73 @@ class MainWindow(QMainWindow):
             self._show_wechat_qr_popup()
         else:
             self._wechat_qr_popup.hide()
+
+    # ---------- 后台自动更新检测 ----------
+    def _trigger_update_check(self) -> bool:
+        """在后台守护线程静默执行一次 4 层更新检测（仅传配置快照，不阻塞界面）。"""
+        with self._probe_lock:
+            if self._closing or self._update_checking:
+                return False
+            self._update_checking = True
+        cfg_snap = self.cfg.copy()
+        if not cfg_snap.check_updates_on_startup:
+            with self._probe_lock:
+                self._update_checking = False
+            return False
+        manifest_url = cfg_snap.update_manifest_url or DEFAULT_VERSION_JSON_URL
+        local_ver = __version__
+
+        def _job() -> None:
+            try:
+                result = check_for_update(
+                    local_ver,
+                    custom_manifest_url=manifest_url,
+                    default_download_url=DEFAULT_DOWNLOAD_URL,
+                    timeout=5.0,
+                )
+            except Exception:
+                result = UpdateCheckResult(
+                    has_update=False,
+                    local_version=local_ver,
+                    download_url=DEFAULT_DOWNLOAD_URL,
+                )
+            finally:
+                with self._probe_lock:
+                    self._update_checking = False
+            if not self._closing:
+                try:
+                    self._probe_signals.update_checked.emit(result)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_job, daemon=True, name="startup-update-check").start()
+        return True
+
+    def _on_update_checked(self, result: UpdateCheckResult) -> None:
+        if self._closing or not isinstance(result, UpdateCheckResult):
+            return
+        self._update_result = result
+        if result.has_update and result.latest_version:
+            self._update_download_url = resolve_download_url(result.download_url, DEFAULT_DOWNLOAD_URL)
+            latest_display = (
+                result.latest_version
+                if result.latest_version.startswith(("v", "V"))
+                else f"v{result.latest_version}"
+            )
+            tip = f"发现新版本 {latest_display}，点击前往下载（如打不开可悬停左侧公众号扫码获取）"
+            if result.notes:
+                tip = f"{tip}\n更新说明：{result.notes}"
+            self.lbl_update_badge.setToolTip(tip)
+            self.lbl_update_badge.setVisible(True)
+        else:
+            self.lbl_update_badge.setVisible(False)
+
+    def _on_update_badge_clicked(self) -> None:
+        if self._closing:
+            return
+        safe_url = resolve_download_url(self._update_download_url, DEFAULT_DOWNLOAD_URL)
+        if validate_download_url(safe_url):
+            QDesktopServices.openUrl(QUrl(safe_url))
 
     def _on_keep_awake_toggled(self, checked: bool) -> None:
         self.spin_keep_awake.setEnabled(bool(checked))
@@ -2504,6 +2601,8 @@ class MainWindow(QMainWindow):
         self._qr_pinned = False
         if hasattr(self, "_qr_hide_timer"):
             self._qr_hide_timer.stop()
+        if hasattr(self, "_update_timer"):
+            self._update_timer.stop()
         if hasattr(self, "_wechat_qr_popup") and self._wechat_qr_popup is not None:
             try:
                 self._wechat_qr_popup.hide()
