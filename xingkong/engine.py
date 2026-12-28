@@ -10,8 +10,8 @@ import cv2
 from PIL import Image
 
 from . import crops
-from .config import Config, DEFAULT_SCREEN, LOGS_DIR, MIN_KEEP_AWAKE_INTERVAL
-from .device import HdcDevice, HdcError, mask_serial
+from .config import Config, DEFAULT_SCREEN, LOGS_DIR, MIN_KEEP_AWAKE_INTERVAL, STAR_BUNDLE
+from .device import HdcDevice, HdcError, HdcStoppedError, mask_serial
 from .metrics import BASE_METRICS, ScreenMetrics
 from .profiles import DeviceProfile, device_profile_id
 from .recovery import RecoveryLevel, RecoveryManager
@@ -53,6 +53,7 @@ class AutomationEngine:
             connection_mode=cfg.connection_mode,
             wireless_host=cfg.wireless_host,
             wireless_port=cfg.wireless_port,
+            stop_event=self.stop_event,
         )
         self.vision = Vision(cfg=cfg)
         self._profiles_dir = profiles_dir
@@ -63,6 +64,8 @@ class AutomationEngine:
         self.recovery = RecoveryManager(
             max_failures=cfg.recovery_max_failures,
             backoff_seconds=cfg.recovery_backoff_seconds,
+            relaunch_timeout_sec=cfg.relaunch_timeout_sec,
+            relaunch_max_retries=cfg.relaunch_max_retries,
         )
         self.unlocked_count = 20
         self.use_visual = crops.has_mature_template(cfg.crop_name)
@@ -189,9 +192,11 @@ class AutomationEngine:
             import json
 
             data = json.loads(Path(self.cfg.grid_path).read_text(encoding="utf-8"))
-            if isinstance(data.get("unlocked_count"), int):
-                self.unlocked_count = max(1, min(24, data["unlocked_count"]))
-        except (OSError, ValueError, TypeError):
+            if isinstance(data, dict):
+                raw = data.get("unlocked_count")
+                if isinstance(raw, int) and not isinstance(raw, bool):
+                    self.unlocked_count = max(1, min(24, raw))
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
 
     def sleep(self, seconds: float) -> bool:
@@ -225,6 +230,8 @@ class AutomationEngine:
                 f"防休眠保活：点击安全天空点 ({x}, {y})（第 {self.keep_awake_clicks} 次，间隔 {interval} 秒）"
             )
             return True
+        except HdcStoppedError:
+            raise
         except HdcError as exc:
             self._last_keep_awake_mono = time.monotonic()
             self._log(f"防休眠保活点击失败（已容错跳过，将在下周期重试）：{exc}")
@@ -260,6 +267,8 @@ class AutomationEngine:
 
     def stop(self) -> None:
         self.stop_event.set()
+        if hasattr(self.device, "set_stop_event"):
+            self.device.set_stop_event(self.stop_event)
 
     def connect(self) -> str:
         self.device.ensure_hdc()
@@ -272,11 +281,11 @@ class AutomationEngine:
             wireless_port=self.cfg.wireless_port,
             auto_connect=True,
         )
-        # 仅在显式 usb 模式下才自动记忆非 TCP 的 USB 序列号；auto / wireless 模式不把动态设备钉死写入 config.json
+        # 仅在显式 usb 模式下才自动记忆非 TCP 的 USB 序列号；使用加锁合并原子写盘，杜绝覆盖 GUI 自动保存的新配置
         if not self.cfg.device and self.cfg.connection_mode == "usb" and ":" not in target:
             self.cfg.device = target
             try:
-                self.cfg.save()
+                Config.update_fields({"device": target})
             except OSError:
                 pass
         # 按设备脱敏哈希加载档案（若未显式指定自定义档案）
@@ -314,24 +323,190 @@ class AutomationEngine:
         self.refresh_metrics_from_image(img)
         return img
 
-    # ---------- 页面准备（接入自愈状态机 L0-L4） ----------
+    # ---------- 页面准备（二级弹层自动关闭 + L0-L4 分级自愈与重启兜底） ----------
+    def _check_clean_garden_after_dismiss(self) -> bool:
+        """关闭二级弹层后的快速干净花园复查。"""
+        if self.stop_event.is_set():
+            return False
+        _img, st, _ = self.screenshot_state()
+        return bool(st["garden"] and st["clean"])
+
+    def _check_clean_garden_once(self) -> bool:
+        """重启轮询期间检查是否已进入干净花园；若遇到普通弹层或启动公告弹窗则尝试顺手关闭一次。"""
+        if self.stop_event.is_set():
+            return False
+        img, state, _ = self.screenshot_state()
+        if state["garden"] and state["clean"]:
+            return True
+        if state["seedbar"] or state["basket"]:
+            self._tap_background()
+            if self.sleep(0.6):
+                return False
+            _img2, st2, _ = self.screenshot_state()
+            return bool(st2["garden"] and st2["clean"])
+        # 重启刚进入时可能弹出公告/活动弹窗：轮询期仅执行原生尺度彩色快速匹配（避免每 2s 全降级扫描耗时）
+        if img is not None:
+            try:
+                hit = self.vision.find_popup_close(img, fast_only=True)
+            except TypeError:
+                try:
+                    hit = self.vision.find_popup_close(img)
+                except Exception:
+                    hit = None
+            except Exception:
+                hit = None
+            if (
+                hit is not None
+                and hit.found
+                and hit.center is not None
+                and not self.metrics.is_in_avoidance_zone(*hit.center)
+            ):
+                px, py = self.metrics.clamp_point(*hit.center)
+                self._log(
+                    f"重启加载期间检测到弹窗关闭按钮 {hit.template_name}"
+                    f"（score={hit.score:.2f}），点击 ({px}, {py})"
+                )
+                self.device.click(px, py)
+                if self.sleep(0.8):
+                    return False
+                _img3, st3, _ = self.screenshot_state()
+                return bool(st3["garden"] and st3["clean"])
+        return False
+
     def ensure_garden(self) -> bool:
-        """确保手机停在干净的花园主页（无弹层），连续异常时走 L0-L4 分级自愈。"""
-        max_attempts = max(4, self.recovery.max_failures + 1)
+        """确保手机停在干净的花园主页（无弹层），支持二级页面自动关闭、外部 App 零误触保护与 L0-L4 分级自愈/重启兜底。"""
+        max_attempts = max(4, self.recovery.max_failures + 3)
+        overlay_dismiss_streak = 0
+        popup_dismiss_attempted = False
         for _attempt in range(max_attempts):
             if self.stop_event.is_set():
                 return False
+            t0 = time.perf_counter()
             img, state, _ = self.screenshot_state()
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            if self.stop_event.is_set():
+                return False
             if state["seedbar"] or state["basket"]:
-                self._log(f"关闭当前弹层（seed={state['seedbar_score']:.2f}, basket={state['basket_score']:.2f}）")
-                self._tap_background()
-                self.sleep(0.8)
-                continue
-            if state["garden"]:
-                self.recovery.record_success()
-                return True
+                if overlay_dismiss_streak < 2:
+                    overlay_dismiss_streak += 1
+                    self._log(
+                        f"阶段 [检测花园]：关闭当前弹层（seed={state['seedbar_score']:.2f}, "
+                        f"basket={state['basket_score']:.2f}，连续第 {overlay_dismiss_streak}/2 次，耗时 {dt_ms:.0f} ms）"
+                    )
+                    self._tap_background()
+                    if self.sleep(0.8):
+                        return False
+                    continue
+                self._log("连续 2 次点击天空未能关闭弹层，转入 L0-L4 分级自愈状态机")
+            else:
+                overlay_dismiss_streak = 0
+                if state["garden"]:
+                    self.recovery.record_success()
+                    self._log(
+                        f"阶段 [检测花园]：已确认干净花园（score={state['go_score']:.2f}, "
+                        f"mode={state.get('garden_mode', 'color')}，耗时 {dt_ms:.0f} ms）"
+                    )
+                    return True
+                # 非花园且非种子栏/收获篮：
+                # 1) 若 popup_close_* 明确命中，直接点击关闭按钮并复检；
+                # 2) 若模板未命中，先短暂重截过滤瞬时帧并核查 foreground_bundle()：
+                #    外部 App 严禁发送 BACK 或点击 (1000,700)，直接走拉起/重启链路；
+                #    仍在鸿蒙星空内才执行 dismiss_popup，且每次尝试后 continue 刷新截图不携带过期帧。
+                if not popup_dismiss_attempted:
+                    popup_dismiss_attempted = True
+                    popup_hit = None
+                    if img is not None:
+                        try:
+                            popup_hit = self.vision.find_popup_close(img)
+                        except Exception:
+                            popup_hit = None
+                    if (
+                        popup_hit is not None
+                        and popup_hit.found
+                        and popup_hit.center is not None
+                        and not self.metrics.is_in_avoidance_zone(*popup_hit.center)
+                    ):
+                        px, py = self.metrics.clamp_point(*popup_hit.center)
+                        self._log(
+                            f"阶段 [关闭二级弹层]：命中关闭按钮 {popup_hit.template_name}"
+                            f"（mode={popup_hit.mode}, score={popup_hit.score:.2f}），点击 ({px}, {py})"
+                        )
+                        self.device.click(px, py)
+                        if self.sleep(0.8) or self.stop_event.is_set():
+                            return False
+                        if self._check_clean_garden_after_dismiss():
+                            self.recovery.record_success()
+                            self._log("检测到非花园弹层/二级页面，已自动关闭并返回花园继续执行")
+                            return True
+                        continue
 
-            # 非花园且非已知种子栏/收获篮弹层：统一交由 L0-L4 分级自愈状态机处理，绝不绕过或饿死自愈
+                    # 模板未命中：先短暂重截过滤 1 帧瞬时动画/模糊
+                    self._log(
+                        f"阶段 [检测花园]：未检出花园且未命中关闭按钮（go_score={state['go_score']:.2f}，"
+                        f"耗时 {dt_ms:.0f} ms），短暂重截并核查前台应用"
+                    )
+                    if self.sleep(0.45) or self.stop_event.is_set():
+                        return False
+                    img, state, _ = self.screenshot_state()
+                    if self.stop_event.is_set():
+                        return False
+                    if state["garden"] and state["clean"]:
+                        self.recovery.record_success()
+                        return True
+                    if state["seedbar"] or state["basket"]:
+                        continue
+
+                    fg = self.device.foreground_bundle() or ""
+                    if fg and fg != STAR_BUNDLE:
+                        if self.cfg.auto_launch:
+                            self._log(
+                                f"检测到当前前台为外部应用（{fg}），跳过返回键与天空点击，直接触发鸿蒙星空拉起/重启链路"
+                            )
+                            rec_ext = self.recovery.relaunch_star_and_wait(
+                                device=self.device,
+                                metrics=self.metrics,
+                                check_garden_fn=self._check_clean_garden_once,
+                                sleep_fn=self.sleep,
+                                log_fn=self._log,
+                                stop_event=self.stop_event,
+                            )
+                            if rec_ext.stopped or self.stop_event.is_set():
+                                return False
+                            if rec_ext.recovered:
+                                return True
+                            if rec_ext.should_abort_round:
+                                self._status("连续失败，安全退避中（需人工检查）")
+                                return False
+                            continue
+                        self.recovery.consecutive_failures = self.recovery.max_failures
+                        self.recovery.last_level = RecoveryLevel.L4
+                        self.recovery.in_l4_backoff = True
+                        self._log(
+                            f"检测到当前前台为外部应用（{fg}），已关闭自动拉起，不执行外部误操作并进入安全退避"
+                        )
+                        self._status("前台非鸿蒙星空，安全退避中")
+                        return False
+
+                    # 确认仍在鸿蒙星空内（或包名未知）：执行二级弹层关闭序列，结束后 continue 刷新截图
+                    self._log("阶段 [关闭二级弹层]：确认位于鸿蒙星空内，依次尝试关闭按钮/返回键/安全天空点")
+                    closed, _method = self.recovery.dismiss_popup(
+                        img_bgr=img,
+                        device=self.device,
+                        vision=self.vision,
+                        metrics=self.metrics,
+                        safe_point=self._safe_sky_point(),
+                        check_clean_fn=self._check_clean_garden_after_dismiss,
+                        sleep_fn=self.sleep,
+                        log_fn=self._log,
+                        stop_event=self.stop_event,
+                    )
+                    if self.stop_event.is_set():
+                        return False
+                    if closed:
+                        return True
+                    continue
+
+            # 非花园，或连续关闭仍未回到干净花园：统一交由 L0-L4 分级自愈状态机（含 L3 重启兜底与 L4 安全退避）
             rec = self.recovery.recover(
                 img_bgr=img,
                 device=self.device,
@@ -341,14 +516,20 @@ class AutomationEngine:
                 auto_launch=self.cfg.auto_launch,
                 sleep_fn=self.sleep,
                 log_fn=self._log,
+                check_garden_fn=self._check_clean_garden_once,
+                stop_event=self.stop_event,
             )
+            if rec.stopped or self.stop_event.is_set():
+                return False
+            if rec.recovered:
+                return True
             if rec.should_abort_round:
                 self._status("连续失败，安全退避中（需人工检查）")
                 return False
-            if self.stop_event.is_set():
-                return False
+        if self.stop_event.is_set():
+            return False
         img, state, _ = self.screenshot_state()
-        if state["garden"]:
+        if state["garden"] and state["clean"]:
             self.recovery.record_success()
             return True
         return False
@@ -360,28 +541,75 @@ class AutomationEngine:
 
     def _dismiss_overlay(self) -> None:
         for _ in range(3):
+            if self.stop_event.is_set():
+                return
             try:
-                _img, state, _ = self.screenshot_state()
+                img, state, _ = self.screenshot_state()
+            except HdcStoppedError:
+                raise
             except HdcError:
                 return
             if not (state["seedbar"] or state["basket"]) and state["garden"]:
                 return
+            if not state["garden"] and not (state["seedbar"] or state["basket"]):
+                fg = self.device.foreground_bundle() or ""
+                if fg and fg != STAR_BUNDLE:
+                    self._log(f"关闭弹层跳过外部应用（{fg}），交由花园检测自愈处理")
+                    return
+                closed, _method = self.recovery.dismiss_popup(
+                    img_bgr=img,
+                    device=self.device,
+                    vision=self.vision,
+                    metrics=self.metrics,
+                    safe_point=self._safe_sky_point(),
+                    check_clean_fn=self._check_clean_garden_after_dismiss,
+                    sleep_fn=self.sleep,
+                    log_fn=self._log,
+                    stop_event=self.stop_event,
+                )
+                if closed or self.stop_event.is_set():
+                    return
             self._tap_background()
-            self.sleep(0.7)
+            if self.sleep(0.7):
+                return
 
     # ---------- 收获 ----------
     def _click_basket_until_closed(self) -> int:
-        """不断点击底部收获篮，直到面板自动关闭。"""
+        """不断点击底部收获篮，直到面板自动关闭（高速模式采用分批批量连点并在每批后复检状态）。"""
         clicks = 0
         limit = max(26, self.unlocked_count + 6)
+        interval_ms = int(self.cfg.click_interval_ms)
+        batch_size = 5 if interval_ms <= 500 else 1
         while clicks < limit and not self.stop_event.is_set():
             _img, state, _ = self.screenshot_state()
             if not state["basket"] or state["basket_center"] is None:
                 break
-            self.device.click(*state["basket_center"])
-            clicks += 1
-            self.sleep(max(0.40, self.cfg.click_interval_ms / 1000 - 0.30))
-        self.sleep(0.5)
+            chunk = min(batch_size, limit - clicks)
+            bx, by = state["basket_center"]
+            if chunk > 1 and hasattr(self.device, "tap_batch"):
+                done = self.device.tap_batch(
+                    bx,
+                    by,
+                    chunk,
+                    interval_ms,
+                    stop_event=self.stop_event,
+                    batch_size=chunk,
+                )
+                clicks += done
+                self.mark_user_activity()
+                if done <= 0 or self.stop_event.is_set():
+                    break
+                self.sleep(0.25)
+            else:
+                self.device.click(bx, by)
+                clicks += 1
+                self.mark_user_activity()
+                self.sleep(max(0.20, interval_ms / 1000.0 - 0.30))
+        if self.stop_event.is_set():
+            return clicks
+        self.sleep(0.45)
+        if self.stop_event.is_set():
+            return clicks
         _img, state, _ = self.screenshot_state()
         if state["basket"]:
             self._tap_background()
@@ -399,33 +627,46 @@ class AutomationEngine:
 
         opened = False
         for f in sorted(flowers, key=lambda it: -it["score"])[:4]:
+            if self.stop_event.is_set():
+                return False
             self.device.click(f["x"], f["y"])
-            self.sleep(0.75)
+            if self.sleep(0.75):
+                return False
             _img, state, _ = self.screenshot_state()
             if state["basket"]:
                 opened = True
                 break
             self._tap_background()
-            self.sleep(0.55)
+            if self.sleep(0.55):
+                return False
         if not opened:
             self._log("点击成熟地块后未出现收获篮，稍后重试")
             self._dismiss_overlay()
             return False
 
+        t_h = time.perf_counter()
         clicks = self._click_basket_until_closed()
+        if self.stop_event.is_set():
+            return False
         if clicks <= 0:
             self._log("收获篮未能生效（点击 0 次）")
             return False
         self.recovery.record_success()
         self._status("收获完成")
-        self._log(f"收获完成：连点收获篮 {clicks} 次")
+        self._log(f"收获完成：连点收获篮 {clicks} 次（耗时 {(time.perf_counter() - t_h):.1f}s）")
         return True
 
     # ---------- 通用（不依赖作物外观）：点地块看反应 ----------
     def _plot_candidates(self, img) -> list[tuple[int, int]]:
+        pts: list[tuple[int, int]] = []
+        if hasattr(self.vision, "find_plot_candidates"):
+            try:
+                pts = list(self.vision.find_plot_candidates(img, max_points=10))
+            except Exception:
+                pts = []
         g = self.vision.guess_plot_point(img)
         if not g:
-            return []
+            return pts
         gx, gy = g
         h, w = img.shape[:2]
         m = ScreenMetrics(w, h)
@@ -440,13 +681,28 @@ class AutomationEngine:
             (0, 45),
         ]
         margin = max(12, int(round(20 * s)))
-        pts: list[tuple[int, int]] = []
+        min_d2 = max(16.0, 28.0 * s) ** 2
         for dx, dy in offsets:
             px = int(round(gx + dx * s))
             py = int(round(gy + dy * s))
             if margin < px < w - margin and m.top_safe_y < py < m.bottom_safe_y - margin:
-                pts.append((px, py))
+                if all((px - ex) ** 2 + (py - ey) ** 2 >= min_d2 for ex, ey in pts):
+                    pts.append((px, py))
         return pts
+
+    @staticmethod
+    def _seedbar_roi_changed(before, after) -> bool:
+        if before is None or after is None or before.shape != after.shape:
+            return True
+        h, w = before.shape[:2]
+        m = ScreenMetrics(w, h)
+        x0, y0, x1, y1 = m.bottom_band_roi(0.08, 0.92, top_dist_from_bottom_base=460, bottom_dist_from_bottom_base=170)
+        if x1 <= x0 or y1 <= y0:
+            return True
+        a = before[y0:y1, x0:x1].astype("float32")
+        b = after[y0:y1, x0:x1].astype("float32")
+        mad = float(cv2.absdiff(a, b).mean())
+        return mad >= 2.0
 
     @staticmethod
     def _local_changed(before, after, x: int, y: int) -> bool:
@@ -463,30 +719,50 @@ class AutomationEngine:
 
     def probe_state(self) -> str:
         """点击一块地看游戏反应：basket=成熟，seedbar=空地，其它弹层=生长中。"""
+        if self.stop_event.is_set():
+            return "unknown"
+        t0 = time.perf_counter()
         img, state, _ = self.screenshot_state()
         if not state["clean"]:
             return "unknown"
-        for x, y in self._plot_candidates(img):
+        cands = self._plot_candidates(img)
+        self._log(f"阶段 [探测地块]：检出 {len(cands)} 个候选地块点，开始探测...")
+        for idx, (x, y) in enumerate(cands, start=1):
             if self.stop_event.is_set():
                 return "unknown"
             self.device.click(x, y)
-            self.sleep(0.75)
+            if self.sleep(0.75):
+                return "unknown"
             img2, st, _ = self.screenshot_state()
             if st["basket"]:
                 self._tap_background()
                 self.sleep(0.55)
                 self.recovery.record_success()
+                self._log(
+                    f"阶段 [探测地块]：第 {idx} 个候选点 ({x}, {y}) 命中成熟收获篮"
+                    f"（score={st['basket_score']:.2f}，耗时 {(time.perf_counter() - t0) * 1000:.0f} ms）"
+                )
                 return "mature"
             if st["seedbar"]:
                 self._tap_background()
                 self.sleep(0.55)
                 self.recovery.record_success()
+                self._log(
+                    f"阶段 [探测地块]：第 {idx} 个候选点 ({x}, {y}) 打开种子栏（空地，"
+                    f"mode={st.get('seedbar_mode', 'color')} score={st['seedbar_score']:.2f}，"
+                    f"耗时 {(time.perf_counter() - t0) * 1000:.0f} ms）"
+                )
                 return "empty"
             if self._local_changed(img, img2, x, y):
                 self._tap_background()
                 self.sleep(0.55)
                 self.recovery.record_success()
+                self._log(
+                    f"阶段 [探测地块]：第 {idx} 个候选点 ({x}, {y}) 弹出生长倒计时（生长中，"
+                    f"耗时 {(time.perf_counter() - t0) * 1000:.0f} ms）"
+                )
                 return "growing"
+        self._log(f"阶段 [探测地块]：未确认明确地块状态（耗时 {(time.perf_counter() - t0) * 1000:.0f} ms）")
         return "unknown"
 
     def harvest_generic(self) -> bool:
@@ -524,28 +800,27 @@ class AutomationEngine:
 
     # ---------- 播种 ----------
     def plant_all(self) -> bool:
-        """点击空地打开种子栏，连点目标作物图标完成播种。"""
+        """点击空地打开种子栏，按分批高速连点目标作物图标并每批复检面板状态完成播种。"""
         self._dismiss_overlay()
-        img, state, _ = self.screenshot_state()
+        base_img, state, _ = self.screenshot_state()
         if not state["garden"]:
             self._log("播种前不在干净花园页面")
             return False
-        if self.vision.find_mature_flowers(img):
+        if self.use_visual and self.vision.find_mature_flowers(base_img):
             self._log("播种前仍有成熟作物，跳过播种")
             return False
-        guess = self.vision.guess_plot_point(img)
-        if guess is None:
+        candidates = self._plot_candidates(base_img)
+        if not candidates:
             self._log("无法定位空地（未找到土壤区域）")
             return False
+
         opened = False
-        gx, gy = guess
-        s = self.metrics.scale
-        offsets = [(0, 0), (-45, 0), (45, 0), (0, -30), (0, 30), (-90, -30), (90, 30)]
-        for dx, dy in offsets:
+        img = base_img
+        for cx, cy in candidates:
             if self.stop_event.is_set():
                 return False
-            cx, cy = self.metrics.clamp_point(gx + dx * s, gy + dy * s)
             self.device.click(cx, cy)
+            self.mark_user_activity()
             self.sleep(0.75)
             img, state, _ = self.screenshot_state()
             if state["seedbar"]:
@@ -555,60 +830,147 @@ class AutomationEngine:
                 self._log("空地候选点实际是成熟作物，先关闭")
                 self._tap_background()
                 self.sleep(0.5)
+                continue
+            if self._local_changed(base_img, img, cx, cy):
+                # 点到了生长中作物（弹出倒计时提示），先关闭弹层再试下一个候选空地
+                self._tap_background()
+                self.sleep(0.45)
         if not opened:
             self._log("点击空地后未打开种子栏")
             self._dismiss_overlay()
             return False
 
-        count = self.unlocked_count
-        img, state, _ = self.screenshot_state()
+        count = max(1, int(self.unlocked_count))
         seed_xy, seed_score = self.vision.find_seed_icon(img, self.cfg.crop_name)
-        if seed_xy is None:
-            self._log(
-                f"种子栏中暂未找到「{self.cfg.crop_name}」图标（匹配度 {seed_score:.2f}），尝试滑动种子栏"
-            )
-            seed_hint_y = self.profile.resolve_point("seed_icon_hint", self.metrics)[1]
-            sx_right = int(round(self.metrics.width * 0.74))
-            sx_left = int(round(self.metrics.width * 0.36))
-            for direction in (-1, 1):
-                for _ in range(4):
-                    if direction < 0:
-                        self.device.swipe(sx_right, seed_hint_y, sx_left, seed_hint_y, 900)
-                    else:
-                        self.device.swipe(sx_left, seed_hint_y, sx_right, seed_hint_y, 900)
-                    self.sleep(0.6)
-                    img, state, _ = self.screenshot_state()
-                    seed_xy, seed_score = self.vision.find_seed_icon(img, self.cfg.crop_name)
-                    if seed_xy is not None:
-                        break
-                if seed_xy is not None:
-                    break
         if seed_xy is None:
             if not crops.seed_template_exists(self.cfg.crop_name):
                 self._log(
                     f"作物「{self.cfg.crop_name}」尚未配置种子图标：请在图形界面点击「采集种子图标」完成校准"
                 )
-            else:
-                self._log(f"在当前种子栏未找到「{self.cfg.crop_name}」图标（匹配度 {seed_score:.2f}）")
+                self._dismiss_overlay()
+                return False
+            self._log(
+                f"阶段 [翻页查找种子]：当前页未找到「{self.cfg.crop_name}」（匹配度 {seed_score:.2f}），开始滑动种子栏查找"
+            )
+            seed_hint_y = self.profile.resolve_point("seed_icon_hint", self.metrics)[1]
+            sx_right = int(round(self.metrics.width * 0.74))
+            sx_left = int(round(self.metrics.width * 0.22))
+            prev_img = img
+            swipe_step = 0
+            for direction in (-1, 1):
+                for _ in range(6):
+                    if self.stop_event.is_set():
+                        return False
+                    swipe_step += 1
+                    t_sw = time.perf_counter()
+                    if direction < 0:
+                        self.device.swipe(sx_right, seed_hint_y, sx_left, seed_hint_y, 650)
+                    else:
+                        self.device.swipe(sx_left, seed_hint_y, sx_right, seed_hint_y, 650)
+                    self.mark_user_activity()
+                    if self.sleep(0.55):
+                        return False
+                    img = self._capture_image("seed")
+                    seed_xy, seed_score = self.vision.find_seed_icon(img, self.cfg.crop_name)
+                    dt_sw = (time.perf_counter() - t_sw) * 1000.0
+                    self._log(
+                        f"阶段 [翻页查找种子]：第 {swipe_step} 次向{'右' if direction < 0 else '左'}翻页"
+                        f"（耗时 {dt_sw:.0f} ms，匹配度 {seed_score:.2f}，{'命中' if seed_xy is not None else '未命中'}）"
+                    )
+                    if seed_xy is not None:
+                        break
+                    # 借助 <3ms 的 detect_seedbar_dock 快速确认种子栏未在滑动中意外关闭
+                    if hasattr(self.vision, "detect_seedbar_dock") and not self.vision.detect_seedbar_dock(img).found:
+                        st_chk = self.vision.detect_state(img)
+                        if not st_chk["seedbar"]:
+                            self._log("滑动查找期间检测到种子栏已意外关闭，中止翻页")
+                            return False
+                    if not self._seedbar_roi_changed(prev_img, img):
+                        # 已滑到当前方向尽头，立即转向另一方向
+                        self._log("阶段 [翻页查找种子]：已滑动到当前方向尽头，切换反方向继续查找")
+                        prev_img = img
+                        break
+                    prev_img = img
+                if seed_xy is not None:
+                    break
+        if seed_xy is None:
+            self._log(f"在当前种子栏未找到「{self.cfg.crop_name}」图标（匹配度 {seed_score:.2f}）")
             self._dismiss_overlay()
             return False
+
+        interval_ms = int(self.cfg.click_interval_ms)
+        # 与收获逻辑对齐：仅 <=500ms 高速模式合批（5 连点），慢速/默认间隔逐击执行以便即时响应 stop_event 与面板收起
+        batch_size = 5 if interval_ms <= 500 else 1
         self._status(f"开始播种 {count} 块地")
         self._log(
-            f"种子栏已打开：连点 {self.cfg.crop_name} 图标 {count} 次 @ {seed_xy}（匹配度 {seed_score:.2f}）"
+            f"阶段 [批量播种进度]：种子栏已打开，{'分批' if batch_size > 1 else '逐击'}连点 {self.cfg.crop_name} 图标"
+            f"（上限 {count} 次，每批 {batch_size} 次，间隔 {interval_ms} ms）@ {seed_xy}（匹配度 {seed_score:.2f}）"
         )
-        for i in range(count):
+        t_plant_start = time.perf_counter()
+        planted = 0
+        zero_progress_streak = 0
+        while planted < count and not self.stop_event.is_set():
+            t_batch = time.perf_counter()
+            chunk = min(batch_size, count - planted)
+            if chunk > 1 and hasattr(self.device, "tap_batch"):
+                done = self.device.tap_batch(
+                    seed_xy[0],
+                    seed_xy[1],
+                    chunk,
+                    interval_ms,
+                    stop_event=self.stop_event,
+                    batch_size=chunk,
+                )
+            else:
+                self.device.click(*seed_xy)
+                done = 1
+
+            self.mark_user_activity()
             if self.stop_event.is_set():
                 return False
-            self.device.click(*seed_xy)
-            if i + 1 < count and self.sleep(self.cfg.click_interval_ms / 1000):
+
+            if done > 0:
+                planted += done
+                zero_progress_streak = 0
+                self._log(
+                    f"阶段 [批量播种进度]：已连点 {planted}/{count} 次（本批 {done} 次，"
+                    f"耗时 {(time.perf_counter() - t_batch) * 1000:.0f} ms）"
+                )
+            else:
+                zero_progress_streak += 1
+
+            if planted >= count or self.stop_event.is_set():
+                break
+            # 每批/每次点击后复检种子栏状态：若全部空地已播满导致种子栏自动关闭，立即停播避免误触底部按钮
+            wait_before_check = 0.25 if batch_size > 1 else max(0.20, interval_ms / 1000.0 - 0.50)
+            if self.sleep(wait_before_check):
                 return False
-        self.sleep(1.2)
+            img_chk, st_chk, _ = self.screenshot_state()
+            if not st_chk["seedbar"]:
+                self._log(f"种子栏已自动关闭（已连点 {planted} 次），空地应已全部播完")
+                break
+            if zero_progress_streak >= 2:
+                self._log("批量播种连续超时无进展，中止本轮播种")
+                if not self.stop_event.is_set():
+                    self._dismiss_overlay()
+                return False
+            new_xy, _new_sc = self.vision.find_seed_icon(img_chk, self.cfg.crop_name)
+            if new_xy is not None:
+                seed_xy = new_xy
+
+        if self.stop_event.is_set():
+            return False
+        self.sleep(0.8)
+        if self.stop_event.is_set():
+            return False
         self._dismiss_overlay()
+        if self.stop_event.is_set():
+            return False
         _img, state, _ = self.screenshot_state()
         if state["garden"]:
             self.recovery.record_success()
             self._status("播种完成，等待成熟")
-            self._log("播种完成")
+            self._log(f"播种完成（实际连点 {planted} 次，总耗时 {(time.perf_counter() - t_plant_start):.1f}s）")
             return True
         self._log("播种后未回到干净花园")
         return False
@@ -628,75 +990,97 @@ class AutomationEngine:
                 self.sleep(0.45)
         return False, None, img
 
-    def collect_current_friend(self) -> int:
-        """采集当前所在好友花园里所有可采集的成熟花。"""
-        self.stop_event.clear()
-        opened, _, img = self._panel_open(2)
-        if opened:
-            self._tap_background()
-            self.sleep(0.6)
-            img = self._capture_image("friend")
-        state = self.vision.detect_state(img)
-        if not self.vision.is_friend_garden(img, state):
-            self._log("当前不在好友花园，无法采集")
-            return 0
+    def collect_current_friend(self, *, reset_stop: bool = True) -> int:
+        """采集当前所在好友花园里所有可采集的成熟花（巡游循环内传入 reset_stop=False 避免擦除停止信号）。"""
+        if reset_stop:
+            self.stop_event.clear()
+        if hasattr(self.device, "set_stop_event"):
+            self.device.set_stop_event(self.stop_event)
         total = 0
-        self._status("采集当前好友花园")
-        for round_no in range(12):
+        try:
             if self.stop_event.is_set():
                 return total
-            opened, bcenter, img = self._panel_open(1)
-            markers = self.vision.find_friend_markers(img)
-            if not opened:
-                if not markers:
-                    if round_no == 0:
-                        self._log("当前好友花园没有可采集的剪刀标记")
-                    break
-                self._log(f"好友花园检测到 {len(markers)} 个剪刀标记，打开大剪刀面板")
-                for m in sorted(markers, key=lambda it: -it["score"])[:5]:
-                    self.device.click(m["x"], m["y"])
-                    self.sleep(0.7)
-                    opened, bcenter, img = self._panel_open(2)
-                    if opened:
+            opened, _, img = self._panel_open(2)
+            if opened:
+                self._tap_background()
+                if self.sleep(0.6):
+                    return total
+                img = self._capture_image("friend")
+            state = self.vision.detect_state(img)
+            if not self.vision.is_friend_garden(img, state):
+                self._log("当前不在好友花园，无法采集")
+                return 0
+            self._status("采集当前好友花园")
+            for round_no in range(12):
+                if self.stop_event.is_set():
+                    return total
+                opened, bcenter, img = self._panel_open(1)
+                markers = self.vision.find_friend_markers(img)
+                if not opened:
+                    if not markers:
+                        if round_no == 0:
+                            self._log("当前好友花园没有可采集的剪刀标记")
                         break
-                    self._tap_background()
-                    self.sleep(0.45)
-            if not opened or bcenter is None:
-                self._log("点击小剪刀后未出现大剪刀面板")
-                break
-            clicks = 0
-            self._log(f"逐次点击大剪刀 @ {bcenter}（面板消失即停）")
-            while clicks < 26 and not self.stop_event.is_set():
-                img_now = self._capture_image("friend")
-                res_now = self.vision.match_big_scissors(img_now)
-                if not res_now.found or res_now.center is None:
-                    self.sleep(0.5)
+                    self._log(f"好友花园检测到 {len(markers)} 个剪刀标记，打开大剪刀面板")
+                    for m in sorted(markers, key=lambda it: -it["score"])[:5]:
+                        if self.stop_event.is_set():
+                            return total
+                        self.device.click(m["x"], m["y"])
+                        if self.sleep(0.7):
+                            return total
+                        opened, bcenter, img = self._panel_open(2)
+                        if opened:
+                            break
+                        self._tap_background()
+                        if self.sleep(0.45):
+                            return total
+                if not opened or bcenter is None:
+                    self._log("点击小剪刀后未出现大剪刀面板")
+                    break
+                clicks = 0
+                self._log(f"逐次点击大剪刀 @ {bcenter}（面板消失即停）")
+                while clicks < 26 and not self.stop_event.is_set():
                     img_now = self._capture_image("friend")
                     res_now = self.vision.match_big_scissors(img_now)
                     if not res_now.found or res_now.center is None:
+                        if self.sleep(0.5):
+                            break
+                        img_now = self._capture_image("friend")
+                        res_now = self.vision.match_big_scissors(img_now)
+                        if not res_now.found or res_now.center is None:
+                            break
+                    self.device.click(*res_now.center)
+                    clicks += 1
+                    if self.sleep(0.55):
                         break
-                self.device.click(*res_now.center)
-                clicks += 1
-                self.sleep(0.55)
-            total += clicks
-            self._log(f"本轮有效点击 {clicks} 次，累计 {total} 次")
-            self.sleep(0.5)
-            opened, _, img = self._panel_open(1)
-            if opened:
-                self._tap_background()
-                self.sleep(0.7)
-                img = self._capture_image("friend")
-            left = self.vision.find_friend_markers(img)
-            self._log(f"本轮后剩余剪刀标记 {len(left)} 个")
-            if not left or clicks == 0:
-                break
-        opened, _, _ = self._panel_open(1)
-        if opened:
-            self._tap_background()
-            self.sleep(0.6)
-        self._status(f"好友采集完成（约 {total} 朵）")
-        self._log(f"当前好友采集结束，约 {total} 朵")
-        return total
+                total += clicks
+                self._log(f"本轮有效点击 {clicks} 次，累计 {total} 次")
+                if self.stop_event.is_set():
+                    return total
+                if self.sleep(0.5):
+                    return total
+                opened, _, img = self._panel_open(1)
+                if opened:
+                    self._tap_background()
+                    if self.sleep(0.7):
+                        return total
+                    img = self._capture_image("friend")
+                left = self.vision.find_friend_markers(img)
+                self._log(f"本轮后剩余剪刀标记 {len(left)} 个")
+                if not left or clicks == 0:
+                    break
+            if not self.stop_event.is_set():
+                opened, _, _ = self._panel_open(1)
+                if opened:
+                    self._tap_background()
+                    self.sleep(0.6)
+            self._status(f"好友采集完成（约 {total} 朵）")
+            self._log(f"当前好友采集结束，约 {total} 朵")
+            return total
+        except HdcStoppedError:
+            self._log("收到停止指令，已立即中止")
+            self._status("已停止")
+            return total
 
     def switch_next_friend(self) -> bool:
         """切换到好友花园底部卡片条中的下一位好友（分辨率自适应）。"""
@@ -759,41 +1143,63 @@ class AutomationEngine:
     def tour_friends(self, limit: int | None = None) -> int:
         """从当前或本家花园开始，依次切换好友并自动采集。"""
         self.stop_event.clear()
-        self.connect()
-        limit = max(1, int(limit or self.cfg.friend_tour_limit))
-        if not self.ensure_friend_garden():
-            self._log("未能进入好友花园")
-            return 0
+        if hasattr(self.device, "set_stop_event"):
+            self.device.set_stop_event(self.stop_event)
         total = 0
-        visited = 0
-        while visited < limit and not self.stop_event.is_set():
-            visited += 1
-            self._log(f"—— 好友巡游 {visited}/{limit} ——")
-            total += self.collect_current_friend()
-            if visited >= limit or self.stop_event.is_set():
-                break
-            if not self.switch_next_friend():
-                self._log("没有更多可见好友或切换失败，结束巡游")
-                break
-            self.sleep(1.2)
         try:
-            opened, _, img = self._panel_open(1)
-            if opened:
-                self._tap_background()
-                self.sleep(0.6)
-                img = self._capture_image("friend")
-            for _ in range(3):
-                self.device.click(*self._go_home_point(img))
-                self.sleep(1.5)
-                img = self._capture_image("friend")
-                st = self.vision.detect_state(img)
-                if st["garden"]:
+            self.connect()
+            limit = max(1, int(limit or self.cfg.friend_tour_limit))
+            if not self.ensure_friend_garden():
+                if self.stop_event.is_set():
+                    self._log("收到停止指令，已立即中止")
+                    self._status("已停止")
+                    return 0
+                self._log("未能进入好友花园")
+                return 0
+            visited = 0
+            while visited < limit and not self.stop_event.is_set():
+                visited += 1
+                self._log(f"—— 好友巡游 {visited}/{limit} ——")
+                total += self.collect_current_friend(reset_stop=False)
+                if visited >= limit or self.stop_event.is_set():
                     break
-        except HdcError:
-            pass
-        self._status(f"好友巡游完成：共采集约 {total} 朵")
-        self._log(f"好友巡游结束，共采集约 {total} 朵")
-        return total
+                if not self.switch_next_friend():
+                    self._log("没有更多可见好友或切换失败，结束巡游")
+                    break
+                if self.sleep(1.2):
+                    break
+            if not self.stop_event.is_set():
+                try:
+                    opened, _, img = self._panel_open(1)
+                    if opened:
+                        self._tap_background()
+                        self.sleep(0.6)
+                        img = self._capture_image("friend")
+                    for _ in range(3):
+                        if self.stop_event.is_set():
+                            break
+                        self.device.click(*self._go_home_point(img))
+                        if self.sleep(1.5):
+                            break
+                        img = self._capture_image("friend")
+                        st = self.vision.detect_state(img)
+                        if st["garden"]:
+                            break
+                except HdcStoppedError:
+                    raise
+                except HdcError:
+                    pass
+            if self.stop_event.is_set():
+                self._log("收到停止指令，已立即中止")
+                self._status("已停止")
+                return total
+            self._status(f"好友巡游完成：共采集约 {total} 朵")
+            self._log(f"好友巡游结束，共采集约 {total} 朵")
+            return total
+        except HdcStoppedError:
+            self._log("收到停止指令，已立即中止")
+            self._status("已停止")
+            return total
 
     # ---------- 主循环 ----------
     def _after_harvest_plant(self) -> bool:
@@ -802,10 +1208,16 @@ class AutomationEngine:
         return self.plant_all()
 
     def run_forever(self) -> None:
-        """自动种植主循环：收获成熟 -> 播种 -> 等待成熟，严守 M1 保活守卫与 L4 安全退避。"""
+        """自动种植主循环：收获成熟 -> 播种 -> 等待成熟，严守 M1 保活守卫、二级弹层关闭、重启兜底与秒停响应。"""
         self.stop_event.clear()
+        if hasattr(self.device, "set_stop_event"):
+            self.device.set_stop_event(self.stop_event)
         try:
             self.connect()
+        except HdcStoppedError:
+            self._log("收到停止指令，已立即中止")
+            self._status("已停止")
+            return
         except HdcError as exc:
             self._status("连接失败")
             self._log(f"连接失败：{exc}")
@@ -818,6 +1230,7 @@ class AutomationEngine:
         next_check = 0.0
         waiting_since: float | None = None
         allow_keep_awake = False
+        round_no = 0
         safe_pt = self._safe_sky_point()
         keep_awake_desc = (
             f"开启（每 {self.cfg.keep_awake_interval} 秒点击安全天空点 {safe_pt}）"
@@ -830,22 +1243,40 @@ class AutomationEngine:
             f"识别方式：{'视觉模板' if self.use_visual else '点地块探测'}，"
             f"屏幕：{self.metrics.width}×{self.metrics.height}，档案：{self.profile.profile_id}，"
             f"点击间隔 {self.cfg.click_interval_ms} ms，已解锁地块 {self.unlocked_count} 块，"
+            f"重启兜底：超时 {self.cfg.relaunch_timeout_sec} 秒 / 最多 {self.cfg.relaunch_max_retries} 次，"
             f"防休眠保活：{keep_awake_desc}"
         )
         while not self.stop_event.is_set():
             now = time.monotonic()
             if now < next_check:
-                interrupted = (
-                    self.wait_with_keep_awake(next_check - now)
-                    if allow_keep_awake and not self.recovery.in_l4_backoff
-                    else self.sleep(next_check - now)
-                )
+                wait_sec = next_check - now
+                use_keep_awake = allow_keep_awake and not self.recovery.in_l4_backoff
+                if wait_sec >= 2.0:
+                    stage_name = "安全退避" if self.recovery.in_l4_backoff else "等待成熟"
+                    self._log(
+                        f"阶段 [{stage_name}]：剩余 {wait_sec:.0f} 秒进入下一轮检测"
+                        f"（防休眠保活：{'开启' if use_keep_awake else '暂停'}）"
+                    )
+                try:
+                    interrupted = (
+                        self.wait_with_keep_awake(wait_sec)
+                        if use_keep_awake
+                        else self.sleep(wait_sec)
+                    )
+                except HdcStoppedError:
+                    self._log("收到停止指令，已立即中止")
+                    break
                 if interrupted:
                     break
                 continue
             allow_keep_awake = False
+            round_no += 1
+            self._log(f"—— 第 {round_no} 轮自动循环开始 ——")
             try:
                 if not self.ensure_garden():
+                    if self.stop_event.is_set():
+                        self._log("收到停止指令，已立即中止")
+                        break
                     allow_keep_awake = False
                     if self.recovery.last_level == RecoveryLevel.L4:
                         backoff = float(self.recovery.backoff_seconds)
@@ -853,9 +1284,15 @@ class AutomationEngine:
                     else:
                         next_check = time.monotonic() + 5
                     continue
+                if self.stop_event.is_set():
+                    self._log("收到停止指令，已立即中止")
+                    break
                 img, state, _ = self.screenshot_state()
                 if not state["clean"]:
                     self._dismiss_overlay()
+                    if self.stop_event.is_set():
+                        self._log("收到停止指令，已立即中止")
+                        break
                     img, state, _ = self.screenshot_state()
                 if not state["clean"]:
                     self._log("花园画面未处于可操作状态，稍后重试")
@@ -868,15 +1305,19 @@ class AutomationEngine:
                     flowers = self.vision.find_mature_flowers(img)
                     if flowers:
                         waiting_since = None
-                        self._log(f"检测到 {len(flowers)} 朵成熟{self.cfg.crop_name}")
+                        self._log(f"第 {round_no} 轮：检测到 {len(flowers)} 朵成熟{self.cfg.crop_name}")
                         if not self.harvest_all(img, flowers):
                             self.mark_user_activity()
                             if self.stop_event.is_set():
+                                self._log("收到停止指令，已立即中止")
                                 break
                             allow_keep_awake = False
                             next_check = time.monotonic() + max(8, self.cfg.check_interval)
                             continue
                         self.mark_user_activity()
+                        if self.stop_event.is_set():
+                            self._log("收到停止指令，已立即中止")
+                            break
                         if self._after_harvest_plant():
                             self.mark_user_activity()
                             waiting_since = time.monotonic()
@@ -900,17 +1341,26 @@ class AutomationEngine:
 
                 self._status("探查花园状态")
                 probe = self.probe_state()
+                if self.stop_event.is_set():
+                    self._log("收到停止指令，已立即中止")
+                    break
                 self.mark_user_activity()
-                self._log(f"花园探测结果：{probe}")
+                self._log(f"第 {round_no} 轮花园探测结果：{probe}")
                 if probe == "mature":
                     waiting_since = None
                     ok = self.harvest_generic()
+                    if self.stop_event.is_set():
+                        self._log("收到停止指令，已立即中止")
+                        break
                     if not ok and self.use_visual:
                         img2, st2, _ = self.screenshot_state()
                         if st2["clean"]:
                             fl = self.vision.find_mature_flowers(img2)
                             ok = bool(fl) and self.harvest_all(img2, fl)
                     self.mark_user_activity()
+                    if self.stop_event.is_set():
+                        self._log("收到停止指令，已立即中止")
+                        break
                     if ok and self._after_harvest_plant():
                         self.mark_user_activity()
                         waiting_since = time.monotonic()
@@ -938,11 +1388,20 @@ class AutomationEngine:
                     allow_keep_awake = False
                     next_check = time.monotonic() + self.cfg.check_interval
                     self._status("等待作物成熟")
+            except HdcStoppedError:
+                self._log("收到停止指令，已立即中止")
+                break
             except HdcError as exc:
+                if self.stop_event.is_set():
+                    self._log("收到停止指令，已立即中止")
+                    break
                 self._log(f"HDC 错误：{exc}")
                 self._status("连接异常，重试中")
                 try:
                     self.connect()
+                except HdcStoppedError:
+                    self._log("收到停止指令，已立即中止")
+                    break
                 except HdcError:
                     pass
                 allow_keep_awake = False
@@ -957,27 +1416,42 @@ class AutomationEngine:
     def run_once(self) -> bool:
         """手动执行一轮：有成熟就收+种，没有就探测空地并播种。"""
         self.stop_event.clear()
-        self.connect()
-        if not self.ensure_garden():
-            return False
-        self.use_visual = crops.has_mature_template(self.cfg.crop_name)
-        img, state, _ = self.screenshot_state()
-        if not state["clean"]:
-            self._dismiss_overlay()
+        if hasattr(self.device, "set_stop_event"):
+            self.device.set_stop_event(self.stop_event)
+        try:
+            self.connect()
+            if not self.ensure_garden():
+                if self.stop_event.is_set():
+                    self._log("收到停止指令，已立即中止")
+                return False
+            self.use_visual = crops.has_mature_template(self.cfg.crop_name)
             img, state, _ = self.screenshot_state()
-        if self.use_visual:
-            flowers = self.vision.find_mature_flowers(img)
-            if flowers:
-                if not self.harvest_all(img, flowers):
+            if not state["clean"]:
+                self._dismiss_overlay()
+                if self.stop_event.is_set():
+                    self._log("收到停止指令，已立即中止")
+                    return False
+                img, state, _ = self.screenshot_state()
+            if self.use_visual:
+                flowers = self.vision.find_mature_flowers(img)
+                if flowers:
+                    if not self.harvest_all(img, flowers):
+                        return False
+                    return self._after_harvest_plant()
+            probe = self.probe_state()
+            if self.stop_event.is_set():
+                self._log("收到停止指令，已立即中止")
+                return False
+            self._log(f"花园探测结果：{probe}")
+            if probe == "mature":
+                if not self.harvest_generic():
                     return False
                 return self._after_harvest_plant()
-        probe = self.probe_state()
-        self._log(f"花园探测结果：{probe}")
-        if probe == "mature":
-            if not self.harvest_generic():
-                return False
-            return self._after_harvest_plant()
-        if probe == "empty":
-            return self.plant_all()
-        self._log(f"当前花园无需操作（probe={probe}）")
-        return True
+            if probe == "empty":
+                return self.plant_all()
+            self._log(f"当前花园无需操作（probe={probe}）")
+            return True
+        except HdcStoppedError:
+            self._log("收到停止指令，已立即中止")
+            self._status("已停止")
+            return False

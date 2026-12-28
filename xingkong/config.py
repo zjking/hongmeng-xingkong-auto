@@ -4,12 +4,49 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import os
 import re
 import sys
+import tempfile
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .updater import validate_download_url
+
+# 进程内配置文件读写互斥锁（防止 GUI 自动保存与后台 Worker 并发写盘冲突）
+_CONFIG_IO_LOCK = threading.RLock()
+
+
+def atomic_write_text(target_path: Path, text: str, encoding: str = "utf-8") -> None:
+    """同目录临时文件 + flush/fsync + os.replace 原子写盘，异常时自动清理临时文件。"""
+    dst = Path(target_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=str(dst.parent),
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 # 开发环境：项目根目录；PyInstaller 打包后：exe 所在目录（assets/bin/data 与 exe 同级）
 if getattr(sys, "frozen", False):
@@ -69,6 +106,11 @@ DEFAULT_KEEP_AWAKE_INTERVAL = 45
 MIN_KEEP_AWAKE_INTERVAL = 3
 MAX_KEEP_AWAKE_INTERVAL = 3600
 
+# 收获篮 / 种子图标连点间隔默认与边界（毫秒）
+DEFAULT_CLICK_INTERVAL_MS = 850
+MIN_CLICK_INTERVAL_MS = 50
+MAX_CLICK_INTERVAL_MS = 3000
+
 # 视觉三级匹配阈值与多尺度默认参数
 DEFAULT_VISION_COLOR_THRESHOLD = 0.72
 DEFAULT_VISION_GRAY_THRESHOLD = 0.66
@@ -79,6 +121,14 @@ DEFAULT_VISION_SCALES: tuple[float, ...] = (0.75, 0.80, 0.90, 1.00, 1.12, 1.25, 
 # 自愈状态机默认参数
 DEFAULT_RECOVERY_MAX_FAILURES = 5
 DEFAULT_RECOVERY_BACKOFF_SECONDS = 15
+
+# 重启兜底默认参数与边界（超时秒数 10..120，最大重试次数 1..10）
+DEFAULT_RELAUNCH_TIMEOUT_SEC = 25
+MIN_RELAUNCH_TIMEOUT_SEC = 10
+MAX_RELAUNCH_TIMEOUT_SEC = 120
+DEFAULT_RELAUNCH_MAX_RETRIES = 3
+MIN_RELAUNCH_MAX_RETRIES = 1
+MAX_RELAUNCH_MAX_RETRIES = 10
 
 
 def clamp_keep_awake_interval(value: object, default: int = DEFAULT_KEEP_AWAKE_INTERVAL) -> int:
@@ -210,11 +260,12 @@ def is_valid_wireless_host(host: object) -> bool:
 
 
 def parse_wireless_port_strict(port: object) -> int | None:
-    """严格解析 1~65535 无线调试端口，拒绝 bool/None/NaN/Inf/非整数/含空白/越界。"""
+    """严格解析 1~65535 无线调试端口，拒绝 bool/None/NaN/Inf/非整数/含空白/越界，并归一为原生 int。"""
     if isinstance(port, bool) or port is None:
         return None
     if isinstance(port, int):
-        return port if MIN_WIRELESS_PORT <= port <= MAX_WIRELESS_PORT else None
+        val = int(port)
+        return val if MIN_WIRELESS_PORT <= val <= MAX_WIRELESS_PORT else None
     if isinstance(port, float):
         if not math.isfinite(port) or not port.is_integer():
             return None
@@ -232,6 +283,26 @@ def coerce_wireless_port(value: object, default: int = 0) -> int:
     """配置层无线端口校验：合法返回 1~65535，未配置或非法返回 default (0)。"""
     parsed = parse_wireless_port_strict(value)
     return parsed if parsed is not None else default
+
+
+def parse_click_interval_ms_strict(value: object) -> int | None:
+    """严格解析连点间隔（毫秒，50~3000），拒绝 bool/None/NaN/Inf/非整数/含空白/越界，并归一为原生 int。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        val = int(value)
+        return val if MIN_CLICK_INTERVAL_MS <= val <= MAX_CLICK_INTERVAL_MS else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        val = int(value)
+        return val if MIN_CLICK_INTERVAL_MS <= val <= MAX_CLICK_INTERVAL_MS else None
+    if isinstance(value, str):
+        if not value or not value.isascii() or not value.isdigit():
+            return None
+        val = int(value)
+        return val if MIN_CLICK_INTERVAL_MS <= val <= MAX_CLICK_INTERVAL_MS else None
+    return None
 
 
 def coerce_update_manifest_url(value: object) -> str:
@@ -287,6 +358,9 @@ class Config:
     # 连续失败自愈状态机参数
     recovery_max_failures: int = DEFAULT_RECOVERY_MAX_FAILURES
     recovery_backoff_seconds: int = DEFAULT_RECOVERY_BACKOFF_SECONDS
+    # 重启兜底参数（关闭→重开→超时未入花园再次重启）
+    relaunch_timeout_sec: int = DEFAULT_RELAUNCH_TIMEOUT_SEC
+    relaunch_max_retries: int = DEFAULT_RELAUNCH_MAX_RETRIES
     # 种子栏里目标作物的图标中心（1320x2848 兼容基线，运行期优先通过设备档案相对锚点映射）
     seed_icon_hint: tuple[int, int] = (248, 2492)
     # 安全背景点：点击上方天空空白处，可关闭弹出面板而不会误触按钮/建筑（各皮肤通用）
@@ -328,7 +402,12 @@ class Config:
             MAX_MATURITY_SECONDS,
         )
         self.check_interval = _coerce_int(self.check_interval, 10, 1)
-        self.click_interval_ms = _coerce_int(self.click_interval_ms, 850, 100)
+        self.click_interval_ms = _coerce_int(
+            self.click_interval_ms,
+            DEFAULT_CLICK_INTERVAL_MS,
+            MIN_CLICK_INTERVAL_MS,
+            MAX_CLICK_INTERVAL_MS,
+        )
         self.max_cycle_retries = _coerce_int(self.max_cycle_retries, 3, 1)
         self.friend_tour_limit = _coerce_int(self.friend_tour_limit, 23, 1)
         self.screen_size = _coerce_screen_size(self.screen_size, DEFAULT_SCREEN)
@@ -350,6 +429,18 @@ class Config:
         )
         self.recovery_backoff_seconds = _coerce_int(
             self.recovery_backoff_seconds, DEFAULT_RECOVERY_BACKOFF_SECONDS, 3, 600
+        )
+        self.relaunch_timeout_sec = _coerce_int(
+            self.relaunch_timeout_sec,
+            DEFAULT_RELAUNCH_TIMEOUT_SEC,
+            MIN_RELAUNCH_TIMEOUT_SEC,
+            MAX_RELAUNCH_TIMEOUT_SEC,
+        )
+        self.relaunch_max_retries = _coerce_int(
+            self.relaunch_max_retries,
+            DEFAULT_RELAUNCH_MAX_RETRIES,
+            MIN_RELAUNCH_MAX_RETRIES,
+            MAX_RELAUNCH_MAX_RETRIES,
         )
         self.background_point = _coerce_point(self.background_point, (1000, 700))
         self.seed_icon_hint = _coerce_point(self.seed_icon_hint, (248, 2492))
@@ -378,10 +469,9 @@ class Config:
         """返回当前配置的独立副本，避免跨线程共享修改。"""
         return replace(self, vision_scales=tuple(self.vision_scales))
 
-    def save(self, path: Path | None = None) -> None:
+    def to_dict(self) -> dict[str, object]:
+        """返回规范化后的可 JSON 序列化配置字典。"""
         self.normalize()
-        target_path = Path(path) if path is not None else CONFIG_PATH
-        target_path.parent.mkdir(parents=True, exist_ok=True)
         payload = self.__dict__.copy()
         for key in (
             "screen_size",
@@ -393,46 +483,69 @@ class Config:
             "go_home_button",
         ):
             payload[key] = list(getattr(self, key))
-        target_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return payload
+
+    def save(self, path: Path | None = None) -> None:
+        with _CONFIG_IO_LOCK:
+            target_path = Path(path) if path is not None else CONFIG_PATH
+            payload = self.to_dict()
+            atomic_write_text(
+                target_path,
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+    @classmethod
+    def update_fields(cls, updates: dict[str, object], path: Path | None = None) -> "Config":
+        """在进程内读写锁保护下重读最新磁盘配置，仅合并指定字段并原子写盘（杜绝旧快照覆写 GUI 新配置）。"""
+        with _CONFIG_IO_LOCK:
+            cfg = cls.load(path)
+            for key, value in updates.items():
+                if hasattr(cfg, key):
+                    setattr(cfg, key, value)
+            cfg.normalize()
+            cfg.save(path)
+            return cfg
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
-        cfg = cls()
-        target_path = Path(path) if path is not None else CONFIG_PATH
-        if target_path.exists():
-            try:
-                raw = json.loads(target_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    tuple_keys = (
-                        "screen_size",
-                        "seed_icon_hint",
-                        "background_point",
-                        "friends_button",
-                        "first_visit_button",
-                        "go_home_button",
-                    )
-                    for key, value in raw.items():
-                        if not hasattr(cfg, key):
-                            continue
-                        if key in tuple_keys:
-                            if not isinstance(value, (list, tuple)) or len(value) != 2:
+        with _CONFIG_IO_LOCK:
+            cfg = cls()
+            target_path = Path(path) if path is not None else CONFIG_PATH
+            if target_path.exists():
+                try:
+                    raw = json.loads(target_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        tuple_keys = (
+                            "screen_size",
+                            "seed_icon_hint",
+                            "background_point",
+                            "friends_button",
+                            "first_visit_button",
+                            "go_home_button",
+                        )
+                        for key, value in raw.items():
+                            if not hasattr(cfg, key):
                                 continue
-                            if isinstance(value[0], bool) or isinstance(value[1], bool):
-                                continue
-                            try:
-                                fx, fy = float(value[0]), float(value[1])
-                                if not (math.isfinite(fx) and math.isfinite(fy)):
+                            if key in tuple_keys:
+                                if not isinstance(value, (list, tuple)) or len(value) != 2:
                                     continue
-                                value = (int(round(fx)), int(round(fy)))
-                            except (ValueError, TypeError, OverflowError):
-                                continue
-                            # 旧版默认背景点 (660,1200) 在新环境皮肤下会误触“星空许愿”，自动迁移到安全天空点
-                            if key == "background_point" and value == (660, 1200):
-                                continue
-                        elif key == "vision_scales":
-                            value = _coerce_scales(value, DEFAULT_VISION_SCALES)
-                        setattr(cfg, key, value)
-            except (OSError, ValueError, TypeError):
-                pass
-        cfg.normalize()
-        return cfg
+                                if isinstance(value[0], bool) or isinstance(value[1], bool):
+                                    continue
+                                try:
+                                    fx, fy = float(value[0]), float(value[1])
+                                    if not (math.isfinite(fx) and math.isfinite(fy)):
+                                        continue
+                                    value = (int(round(fx)), int(round(fy)))
+                                except (ValueError, TypeError, OverflowError):
+                                    continue
+                                # 旧版默认背景点 (660,1200) 在新环境皮肤下会误触“星空许愿”，自动迁移到安全天空点
+                                if key == "background_point" and value == (660, 1200):
+                                    continue
+                            elif key == "vision_scales":
+                                value = _coerce_scales(value, DEFAULT_VISION_SCALES)
+                            setattr(cfg, key, value)
+                except (OSError, ValueError, TypeError):
+                    pass
+            cfg.normalize()
+            return cfg

@@ -8,9 +8,10 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QObject, QTimer, QUrl, Qt, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QObject, QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -25,6 +26,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QStyle,
+    QStyleOptionSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -38,18 +41,22 @@ from xingkong.config import (
     DEFAULT_KEEP_AWAKE_INTERVAL,
     DEFAULT_SCREEN,
     LOGS_DIR,
+    MAX_CLICK_INTERVAL_MS,
     MAX_KEEP_AWAKE_INTERVAL,
     MAX_MATURITY_SECONDS,
+    MIN_CLICK_INTERVAL_MS,
     MIN_KEEP_AWAKE_INTERVAL,
     MIN_MATURITY_SECONDS,
     SHOTS_DIR,
     TEMPLATES_DIR,
+    atomic_write_text,
     resolve_asset_path,
 )
 from xingkong.device import (
     HdcCheckResult,
     HdcDevice,
     HdcStatus,
+    HdcStoppedError,
     ScreenSizeInfo,
     SleepTimeoutInfo,
     WirelessActionResult,
@@ -88,11 +95,29 @@ QPushButton#primary { background: #1f8a70; color: white; border: none; }
 QPushButton#primary:hover { background: #187560; }
 QPushButton#danger { background: #d9534f; color: white; border: none; }
 QPushButton#danger:hover { background: #bf413d; }
-QPushButton:disabled { color: #9aa8b2; background: #ecf0f3; }
+QPushButton:disabled,
+QPushButton:disabled:hover,
+QPushButton#primary:disabled,
+QPushButton#primary:disabled:hover,
+QPushButton#danger:disabled,
+QPushButton#danger:disabled:hover {
+    background: #e4eaee;
+    color: #8e9ca6;
+    border: 1px solid #d2dce2;
+}
+QLabel#emptyPlotTip { background: transparent; color: #6b7c87; font-size: 11px; }
 QPushButton#compact { padding: 4px 12px; font-size: 12px; border-radius: 6px; }
-QSpinBox, QLineEdit, QComboBox { padding: 5px 8px; border: 1px solid #cdd9e1; border-radius: 6px; background: white; }
-QSpinBox { min-width: 90px; }
-QLineEdit:disabled, QComboBox:disabled { background: #ecf0f3; color: #7d8b96; }
+QLineEdit, QComboBox { padding: 5px 8px; border: 1px solid #cdd9e1; border-radius: 6px; background: white; }
+QSpinBox { padding: 4px 26px 4px 8px; border: 1px solid #cdd9e1; border-radius: 6px; background: white; min-width: 96px; min-height: 22px; }
+QSpinBox:focus, QLineEdit:focus, QComboBox:focus { border-color: #1f8a70; }
+QSpinBox:disabled, QLineEdit:disabled, QComboBox:disabled { background: #ecf0f3; color: #7d8b96; }
+QSpinBox::up-button, QSpinBox::down-button { subcontrol-origin: border; width: 22px; border: none; background: #f6f9fb; }
+QSpinBox::up-button { subcontrol-position: top right; margin-top: 1px; margin-right: 1px; border-top-right-radius: 5px; border-left: 1px solid #d5e0e7; border-bottom: 1px solid #e3ecf1; }
+QSpinBox::down-button { subcontrol-position: bottom right; margin-bottom: 1px; margin-right: 1px; border-bottom-right-radius: 5px; border-left: 1px solid #d5e0e7; }
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background: #e3f1f6; }
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed { background: #cde4ee; }
+QSpinBox::up-button:disabled, QSpinBox::down-button:disabled { background: #ecf0f3; }
+QSpinBox::up-arrow, QSpinBox::down-arrow { width: 0px; height: 0px; image: none; }
 QFrame#footerBar { background: #edf4f8; border: 1px solid #dbe6ee; border-radius: 10px; }
 QLabel#wechatLink { color: #1f8a70; font-weight: 700; text-decoration: underline; }
 QLabel#wechatLink:hover { color: #156d58; }
@@ -149,6 +174,71 @@ def _pil_to_qpixmap(pil_img: Image.Image) -> QPixmap:
     data = rgb.tobytes("raw", "RGB")
     qimg = QImage(data, rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888)
     return QPixmap.fromImage(qimg.copy())
+
+
+class IconSpinBox(QSpinBox):
+    """自绘高清矢量上下箭头的 QSpinBox，彻底修复 Windows QSS 下箭头退化为极小黑点的问题。
+
+    直接使用 QPainter 抗锯齿矢量绘制，零 QtSvg/外部资源依赖，兼容 100%~200%+ 高 DPI 与 PyInstaller 打包。
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.UpDownArrows)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        opt = QStyleOptionSpinBox()
+        self.initStyleOption(opt)
+        style = self.style()
+        up_rect = style.subControlRect(
+            QStyle.ComplexControl.CC_SpinBox, opt, QStyle.SubControl.SC_SpinBoxUp, self
+        )
+        down_rect = style.subControlRect(
+            QStyle.ComplexControl.CC_SpinBox, opt, QStyle.SubControl.SC_SpinBoxDown, self
+        )
+        step_enabled = opt.stepEnabled
+        up_active = self.isEnabled() and bool(step_enabled & QAbstractSpinBox.StepEnabledFlag.StepUpEnabled)
+        down_active = self.isEnabled() and bool(step_enabled & QAbstractSpinBox.StepEnabledFlag.StepDownEnabled)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        active_color = QColor("#215a73")
+        inactive_color = QColor("#a8b6c0")
+
+        if up_rect.isValid() and up_rect.width() >= 6 and up_rect.height() >= 4:
+            cx = up_rect.x() + up_rect.width() / 2.0
+            cy = up_rect.y() + up_rect.height() / 2.0
+            half_w = min(4.2, up_rect.width() * 0.24)
+            half_h = min(2.6, up_rect.height() * 0.24)
+            tri_up = QPolygonF(
+                [
+                    QPointF(cx, cy - half_h),
+                    QPointF(cx - half_w, cy + half_h),
+                    QPointF(cx + half_w, cy + half_h),
+                ]
+            )
+            painter.setBrush(QBrush(active_color if up_active else inactive_color))
+            painter.drawPolygon(tri_up)
+
+        if down_rect.isValid() and down_rect.width() >= 6 and down_rect.height() >= 4:
+            cx = down_rect.x() + down_rect.width() / 2.0
+            cy = down_rect.y() + down_rect.height() / 2.0
+            half_w = min(4.2, down_rect.width() * 0.24)
+            half_h = min(2.6, down_rect.height() * 0.24)
+            tri_down = QPolygonF(
+                [
+                    QPointF(cx - half_w, cy - half_h),
+                    QPointF(cx + half_w, cy - half_h),
+                    QPointF(cx, cy + half_h),
+                ]
+            )
+            painter.setBrush(QBrush(active_color if down_active else inactive_color))
+            painter.drawPolygon(tri_down)
+
+        painter.end()
 
 
 class _CaptureSignals(QObject):
@@ -988,6 +1078,10 @@ class Worker(threading.Thread):
             else:
                 self.engine.run_forever()
                 ok = True
+        except HdcStoppedError:
+            self.signals.log.emit("收到停止指令，已立即中止")
+            self.signals.status.emit("已停止")
+            ok = False
         except Exception as exc:
             self.signals.log.emit(f"运行异常：{type(exc).__name__}: {exc}")
         finally:
@@ -995,12 +1089,25 @@ class Worker(threading.Thread):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        config_path: Path | None = None,
+        grid_path: Path | None = None,
+    ) -> None:
         super().__init__()
         self.setWindowTitle(f"鸿蒙星空自动化助手 v{__version__}")
         self.resize(1020, 860)
-        self._has_saved_keep_awake_interval = self._config_has_key("keep_awake_interval")
-        self.cfg = Config.load()
+        self._config_path: Path = Path(config_path) if config_path is not None else CONFIG_PATH
+        self._explicit_grid_path: Path | None = (
+            Path(grid_path)
+            if grid_path is not None
+            else (self._config_path.parent / "grid.json" if config_path is not None else None)
+        )
+        self._has_saved_keep_awake_interval = self._config_has_key("keep_awake_interval", self._config_path)
+        self.cfg = Config.load(self._config_path)
+        if self._explicit_grid_path is not None:
+            self.cfg.grid_path = str(self._explicit_grid_path)
         self.current_profile_id: str = self.cfg.profile_id or device_profile_id(self.cfg.device)
         self.current_screen_size: tuple[int, int] = self.cfg.screen_size
         self._resolution_probed: bool = False
@@ -1010,6 +1117,12 @@ class MainWindow(QMainWindow):
         self._running: bool = False
         self._closing = False
         self._loading_ui = False
+        self._config_dirty: bool = False
+        self._grid_dirty: bool = False
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(300)
+        self._autosave_timer.timeout.connect(self._flush_autosave)
         self._probe_lock = threading.Lock()
         self._hdc_checking = False
         self._sleep_probing = False
@@ -1061,11 +1174,12 @@ class MainWindow(QMainWindow):
             self._update_timer.start()
 
     @staticmethod
-    def _config_has_key(key: str) -> bool:
-        if not CONFIG_PATH.exists():
+    def _config_has_key(key: str, path: Path | None = None) -> bool:
+        target = Path(path) if path is not None else CONFIG_PATH
+        if not target.exists():
             return False
         try:
-            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            raw = json.loads(target.read_text(encoding="utf-8"))
             return isinstance(raw, dict) and key in raw
         except (OSError, ValueError, TypeError):
             return False
@@ -1187,9 +1301,12 @@ class MainWindow(QMainWindow):
 
         ctrl_card = QFrame()
         ctrl_card.setObjectName("card")
-        ctrl = QHBoxLayout(ctrl_card)
-        ctrl.setContentsMargins(14, 12, 14, 12)
-        self.btn_start = QPushButton("▶ 开始自动循环")
+        ctrl_card_layout = QVBoxLayout(ctrl_card)
+        ctrl_card_layout.setContentsMargins(14, 12, 14, 10)
+        ctrl_card_layout.setSpacing(6)
+        ctrl = QHBoxLayout()
+        ctrl.setContentsMargins(0, 0, 0, 0)
+        self.btn_start = QPushButton("开始自动循环")
         self.btn_start.setObjectName("primary")
         self.btn_stop = QPushButton("■ 停止")
         self.btn_stop.setObjectName("danger")
@@ -1199,6 +1316,13 @@ class MainWindow(QMainWindow):
         ctrl.addWidget(self.btn_stop)
         ctrl.addWidget(self.btn_once)
         ctrl.addStretch(1)
+        ctrl_card_layout.addLayout(ctrl)
+        self.lbl_empty_plot_tip = QLabel(
+            "提示：建议先将土地里的作物采集清空后再开启自动循环，避免首轮成熟计时偏差。"
+        )
+        self.lbl_empty_plot_tip.setObjectName("emptyPlotTip")
+        self.lbl_empty_plot_tip.setWordWrap(True)
+        ctrl_card_layout.addWidget(self.lbl_empty_plot_tip)
         left.addWidget(ctrl_card)
 
         form_card = QFrame()
@@ -1206,29 +1330,32 @@ class MainWindow(QMainWindow):
         form = QFormLayout(form_card)
         form.setContentsMargins(16, 12, 16, 12)
         form.setSpacing(8)
-        self.spin_maturity = QSpinBox()
+        self.spin_maturity = IconSpinBox()
         self.spin_maturity.setRange(MIN_MATURITY_SECONDS, MAX_MATURITY_SECONDS)
         self.spin_maturity.setSuffix(" 秒")
-        self.spin_interval = QSpinBox()
+        self.spin_interval = IconSpinBox()
         self.spin_interval.setRange(2, 300)
         self.spin_interval.setSuffix(" 秒")
-        self.spin_click = QSpinBox()
-        self.spin_click.setRange(300, 3000)
+        self.spin_click = IconSpinBox()
+        self.spin_click.setRange(MIN_CLICK_INTERVAL_MS, MAX_CLICK_INTERVAL_MS)
         self.spin_click.setSingleStep(50)
         self.spin_click.setSuffix(" 毫秒")
-        self.spin_unlocked = QSpinBox()
+        self.spin_click.setToolTip(
+            f"收获篮与种子图标连点间隔（支持低至 {MIN_CLICK_INTERVAL_MS}~100 毫秒高速批量连点）"
+        )
+        self.spin_unlocked = IconSpinBox()
         self.spin_unlocked.setRange(1, 24)
         self.spin_unlocked.setSuffix(" 块")
         self.chk_launch = QCheckBox("不在前台时自动拉起鸿蒙星空")
         self.chk_keep_awake = QCheckBox("开启防休眠/防锁屏保活（等待期定时点击安全天空点）")
-        self.spin_keep_awake = QSpinBox()
+        self.spin_keep_awake = IconSpinBox()
         self.spin_keep_awake.setRange(MIN_KEEP_AWAKE_INTERVAL, MAX_KEEP_AWAKE_INTERVAL)
         self.spin_keep_awake.setSuffix(" 秒")
         self.spin_keep_awake.setToolTip("等待作物成熟期间，每隔该秒数点击一次安全天空点以防手机自动休眠锁屏")
         self.btn_read_sleep = QPushButton("读取休眠并填充")
         self.btn_read_sleep.setToolTip("只读探测手机系统屏幕休眠时间，并自动计算填充安全保活间隔")
         keep_row = QHBoxLayout()
-        keep_row.setContentsMargins(0, 0, 0, 0)
+        keep_row.setContentsMargins(0, 1, 0, 1)
         keep_row.addWidget(self.spin_keep_awake)
         keep_row.addWidget(self.btn_read_sleep)
         keep_row.addStretch(1)
@@ -1270,7 +1397,7 @@ class MainWindow(QMainWindow):
         friend_row = QHBoxLayout()
         self.btn_collect_friend = QPushButton("采集当前好友")
         self.btn_tour = QPushButton("好友巡游采集")
-        self.spin_friend_limit = QSpinBox()
+        self.spin_friend_limit = IconSpinBox()
         self.spin_friend_limit.setRange(1, 100)
         self.spin_friend_limit.setSuffix(" 位")
         self.spin_friend_limit.setToolTip("依次巡游的好友数量上限")
@@ -1366,12 +1493,20 @@ class MainWindow(QMainWindow):
         self.btn_capture_template.clicked.connect(self._open_template_capture)
         self.btn_refresh_snapshot.clicked.connect(self._trigger_snapshot_refresh)
         self.combo_conn_mode.currentIndexChanged.connect(self._on_conn_mode_changed)
+        self.edit_wireless_host.textChanged.connect(lambda _t: self._schedule_autosave())
+        self.edit_wireless_port.textChanged.connect(lambda _t: self._schedule_autosave())
         self.btn_connect_wireless.clicked.connect(self._connect_wireless_clicked)
         self.btn_disconnect_wireless.clicked.connect(self._disconnect_wireless_clicked)
         self.chk_keep_awake.toggled.connect(self._on_keep_awake_toggled)
         self.spin_keep_awake.valueChanged.connect(self._on_keep_awake_value_changed)
+        self.spin_maturity.valueChanged.connect(lambda _v: self._schedule_autosave())
+        self.spin_interval.valueChanged.connect(lambda _v: self._schedule_autosave())
+        self.spin_click.valueChanged.connect(lambda _v: self._schedule_autosave())
+        self.spin_unlocked.valueChanged.connect(lambda _v: self._schedule_autosave(grid_dirty=True))
+        self.spin_friend_limit.valueChanged.connect(lambda _v: self._schedule_autosave())
+        self.chk_launch.toggled.connect(lambda _c: self._schedule_autosave())
         self.combo_crop.activated.connect(self._on_crop_selected)
-        self.combo_crop.currentTextChanged.connect(lambda _t: self._update_seed_status())
+        self.combo_crop.currentTextChanged.connect(self._on_crop_text_changed)
         self.btn_seed_calibrate.clicked.connect(self._calibrate_seed_icon)
         self.lbl_wechat_link.hovered_in.connect(self._on_wechat_hover_in)
         self.lbl_wechat_link.hovered_out.connect(self._on_wechat_hover_out)
@@ -1396,6 +1531,22 @@ class MainWindow(QMainWindow):
 
     def _load_config_into_ui(self) -> None:
         self._loading_ui = True
+        widgets = (
+            self.combo_crop,
+            self.combo_conn_mode,
+            self.edit_wireless_host,
+            self.edit_wireless_port,
+            self.spin_maturity,
+            self.spin_interval,
+            self.spin_click,
+            self.spin_unlocked,
+            self.chk_launch,
+            self.chk_keep_awake,
+            self.spin_keep_awake,
+            self.spin_friend_limit,
+        )
+        for w in widgets:
+            w.blockSignals(True)
         try:
             crop = self.cfg.crop_name or "黄色向日葵"
             if self.combo_crop.findText(crop) < 0:
@@ -1421,7 +1572,28 @@ class MainWindow(QMainWindow):
             )
             self._update_seed_status()
         finally:
+            for w in widgets:
+                w.blockSignals(False)
+            self._config_dirty = False
+            self._grid_dirty = False
             self._loading_ui = False
+
+    def _schedule_autosave(self, *, grid_dirty: bool = False) -> None:
+        """参数变更后防抖自动保存（初始化加载与关闭阶段屏蔽信号重入）。"""
+        if self._loading_ui or self._closing:
+            return
+        self._config_dirty = True
+        if grid_dirty:
+            self._grid_dirty = True
+        self._autosave_timer.start()
+
+    def _flush_autosave(self) -> None:
+        if self._closing or not (self._config_dirty or self._grid_dirty):
+            return
+        try:
+            self._save_ui_config(write_grid=self._grid_dirty)
+        except OSError:
+            pass
 
     def _current_connection_mode(self) -> str:
         data = self.combo_conn_mode.currentData()
@@ -1462,6 +1634,7 @@ class MainWindow(QMainWindow):
         with self._probe_lock:
             self._bump_hdc_probe_gen_locked()
         self._sync_connection_cfg_from_ui()
+        self._schedule_autosave()
         if not self._running:
             self._trigger_hdc_check(manual=False)
 
@@ -1597,10 +1770,12 @@ class MainWindow(QMainWindow):
 
     def _on_keep_awake_toggled(self, checked: bool) -> None:
         self.spin_keep_awake.setEnabled(bool(checked))
+        self._schedule_autosave()
 
     def _on_keep_awake_value_changed(self, _value: int) -> None:
-        if not self._programmatic_keep_awake_update:
+        if not self._programmatic_keep_awake_update and not self._loading_ui:
             self._user_edited_keep_awake = True
+            self._schedule_autosave()
 
     def _set_keep_awake_spin_programmatically(self, value: int) -> None:
         clamped = max(MIN_KEEP_AWAKE_INTERVAL, min(MAX_KEEP_AWAKE_INTERVAL, int(value)))
@@ -1938,6 +2113,7 @@ class MainWindow(QMainWindow):
         self.cfg.connection_mode = "wireless"
         self.cfg.wireless_host = clean_host
         self.cfg.wireless_port = clean_port
+        self._schedule_autosave()
         self.btn_connect_wireless.setEnabled(False)
         self.btn_connect_wireless.setText("连接中...")
         self.btn_disconnect_wireless.setEnabled(False)
@@ -2335,9 +2511,21 @@ class MainWindow(QMainWindow):
         if is_manual or not sleep_busy:
             self.btn_read_sleep.setEnabled(True)
             self.btn_read_sleep.setText("读取休眠并填充")
-        should_fill = bool(apply_recommended and info.ok and (is_manual or not self._user_edited_keep_awake))
+        should_fill = bool(
+            info.ok
+            and (
+                (is_manual and apply_recommended)
+                or (
+                    apply_recommended
+                    and not self._has_saved_keep_awake_interval
+                    and not self._user_edited_keep_awake
+                )
+            )
+        )
         if should_fill:
             self._set_keep_awake_spin_programmatically(int(info.recommended_interval))
+            if is_manual or not self._has_saved_keep_awake_interval:
+                self._schedule_autosave()
         if info.ok:
             if info.never_sleep:
                 self.lbl_sleep_info.setStyleSheet("color: #157347; font-size: 11px;")
@@ -2386,6 +2574,8 @@ class MainWindow(QMainWindow):
         return name or "黄色向日葵"
 
     def _on_crop_selected(self, index: int) -> None:
+        if self._loading_ui:
+            return
         name = self.combo_crop.itemText(index).strip()
         if not name:
             return
@@ -2393,16 +2583,21 @@ class MainWindow(QMainWindow):
         if seconds is not None:
             self.spin_maturity.setValue(int(seconds))
         self._update_seed_status()
+        self._schedule_autosave()
+
+    def _on_crop_text_changed(self, _text: str) -> None:
+        self._update_seed_status()
+        self._schedule_autosave()
 
     def _update_seed_status(self) -> None:
         name = self._current_crop_name()
         if crops.seed_template_exists(name):
             mode = "视觉模板识别成熟" if crops.has_mature_template(name) else "点地块探测成熟"
-            self.lbl_seed_status.setText(f"✅ 已配置（{mode}）")
+            self.lbl_seed_status.setText(f"已配置（{mode}）")
             self.lbl_seed_status.setStyleSheet("color:#1f8a70;")
             self.btn_seed_calibrate.setText("重新采集")
         else:
-            self.lbl_seed_status.setText("⚠ 未配置，请先采集种子图标")
+            self.lbl_seed_status.setText("未配置，请先采集种子图标")
             self.lbl_seed_status.setStyleSheet("color:#c26a00;")
             self.btn_seed_calibrate.setText("采集种子图标")
 
@@ -2454,7 +2649,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(dialog, "采集失败", str(exc))
                 return
             self.cfg.crop_name = name
-            self.cfg.save()
+            self.cfg.save(self._config_path)
             self._append_log(f"已保存「{name}」种子图标模板：{path}")
             self._update_seed_status()
             QMessageBox.information(dialog, "完成", f"已保存「{name}」的种子图标模板。")
@@ -2466,8 +2661,13 @@ class MainWindow(QMainWindow):
     def _read_unlocked(self) -> int:
         try:
             data = json.loads(Path(self.cfg.grid_path).read_text(encoding="utf-8"))
-            return int(data.get("unlocked_count", 20))
-        except (OSError, ValueError, TypeError):
+            if not isinstance(data, dict):
+                return 20
+            raw = data.get("unlocked_count", 20)
+            if isinstance(raw, bool):
+                return 20
+            return max(1, min(24, int(raw)))
+        except (OSError, ValueError, TypeError, AttributeError):
             return 20
 
     def _load_recent_log(self) -> None:
@@ -2507,8 +2707,13 @@ class MainWindow(QMainWindow):
         self._render_preview_pixmap(pix)
 
     # ---------- 运行控制 ----------
-    def _apply_ui_to_config(self) -> Config:
-        cfg = Config.load()
+    def _save_ui_config(self, *, write_grid: bool = True) -> Config:
+        """将当前界面全部参数持久化到 config.json（及按需写入 grid.json 的已解锁地块数）。"""
+        if hasattr(self, "_autosave_timer"):
+            self._autosave_timer.stop()
+        cfg = Config.load(self._config_path)
+        if self._explicit_grid_path is not None:
+            cfg.grid_path = str(self._explicit_grid_path)
         cfg.connection_mode = self._current_connection_mode()
         cfg.wireless_host = self.edit_wireless_host.text().strip()
         port_txt = self.edit_wireless_port.text().strip()
@@ -2525,17 +2730,35 @@ class MainWindow(QMainWindow):
         cfg.crop_name = self._current_crop_name()
         cfg.screen_size = self.current_screen_size or DEFAULT_SCREEN
         cfg.normalize()
-        cfg.save()
+        cfg.save(self._config_path)
         self.cfg = cfg.copy()
+        self._has_saved_keep_awake_interval = True
+        self._config_dirty = False
+        if write_grid:
+            try:
+                path = Path(cfg.grid_path)
+                data: dict = {}
+                if path.exists():
+                    try:
+                        parsed = json.loads(path.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict):
+                            data = parsed
+                    except (OSError, ValueError, TypeError):
+                        data = {}
+                data["unlocked_count"] = int(self.spin_unlocked.value())
+                atomic_write_text(
+                    path,
+                    json.dumps(data, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                self._grid_dirty = False
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        return cfg
+
+    def _apply_ui_to_config(self) -> Config:
+        cfg = self._save_ui_config(write_grid=True)
         self._user_edited_keep_awake = True
-        try:
-            path = Path(cfg.grid_path)
-            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-            data["unlocked_count"] = int(self.spin_unlocked.value())
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        except (OSError, ValueError):
-            pass
         return cfg
 
     def _append_log(self, text: str) -> None:
@@ -2560,6 +2783,7 @@ class MainWindow(QMainWindow):
         self.edit_wireless_port.setEnabled(not running)
         self.btn_connect_wireless.setEnabled((not running) and (not self._wireless_busy))
         self.btn_disconnect_wireless.setEnabled((not running) and (not self._wireless_busy))
+        self.btn_stop.setText("■ 停止")
         self.btn_stop.setEnabled(running)
         if hasattr(self, "_hdc_timer"):
             self._hdc_timer.setInterval(HDC_CHECK_RUNNING_MS if running else HDC_CHECK_IDLE_MS)
@@ -2583,20 +2807,28 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def _stop(self) -> None:
+        self.btn_stop.setText("正在停止...")
+        self.btn_stop.setEnabled(False)
         if self.engine is not None:
             self.engine.stop()
-        self._append_log("已请求停止，等待当前动作结束...")
-        self._set_status("停止中...")
+        self._append_log("已发出停止指令，正在立即中止当前操作...")
+        self._set_status("正在停止...")
 
     def _on_finished(self, _ok: bool) -> None:
         if self._closing:
             return
         self._set_running(False)
+        if self.status_pill.text() in ("正在停止...", "停止中..."):
+            self._set_status("已停止")
 
     def _set_status(self, text: str) -> None:
         self.status_pill.setText(text)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if hasattr(self, "_autosave_timer"):
+            self._autosave_timer.stop()
+        if self._config_dirty or self._grid_dirty:
+            self._flush_autosave()
         self._closing = True
         self._qr_pinned = False
         if hasattr(self, "_qr_hide_timer"):

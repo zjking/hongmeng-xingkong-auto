@@ -7,8 +7,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -18,8 +20,10 @@ from .config import (
     DEFAULT_CONNECTION_MODE,
     DEFAULT_KEEP_AWAKE_INTERVAL,
     DEFAULT_SCREEN,
+    MAX_CLICK_INTERVAL_MS,
     MAX_KEEP_AWAKE_INTERVAL,
     MAX_WIRELESS_PORT,
+    MIN_CLICK_INTERVAL_MS,
     MIN_KEEP_AWAKE_INTERVAL,
     MIN_WIRELESS_PORT,
     SHOTS_DIR,
@@ -30,8 +34,13 @@ from .config import (
     parse_wireless_port_strict,
 )
 
+from .metrics import Anchor, BASE_METRICS, ScreenMetrics
+
 if TYPE_CHECKING:
     from PIL import Image
+
+# 元服务右上角关闭胶囊按钮实测区域 [1130, 164][1265, 286] 中心 (1198, 225) 对应 top-right 比例锚点
+STAR_CAPSULE_CLOSE_ANCHOR = Anchor.from_px(1198, 225, BASE_METRICS, corner="top-right")
 
 NEVER_SLEEP_RECOMMENDED_INTERVAL = 300
 NEVER_SLEEP_THRESHOLD_SECONDS = 86400  # >= 24 小时视为常亮/永不休眠
@@ -82,7 +91,17 @@ _VALID_TARGET_STATES = {
 
 
 class HdcError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, output: str = "") -> None:
+        super().__init__(message)
+        self.output = output
+
+
+class HdcTimeoutError(HdcError):
+    """HDC 命令执行超时异常（无法确认远端是否已部分执行）。"""
+
+
+class HdcStoppedError(HdcError):
+    """收到用户停止信号后立即中止 HDC 命令抛出的轻量异常。"""
 
 
 class HdcStatus(str, Enum):
@@ -191,6 +210,48 @@ def parse_wireless_endpoint(spec: object) -> tuple[str, int]:
 
 def _valid_screen_dims(w: int, h: int) -> bool:
     return 100 <= w <= 16384 and 100 <= h <= 16384
+
+
+def _validate_strict_int(value: object, name: str, *, min_val: int, max_val: int) -> int:
+    """严格校验整数参数并归一为原生 int，拒绝 bool/None/NaN/Inf/非整数浮点/非数字串/越界与重写 __format__ 的子类。"""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} 必须是整数，当前为：{value!r}")
+    if isinstance(value, int):
+        val = int(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{name} 必须是整数，当前为：{value!r}")
+        val = int(value)
+    elif isinstance(value, str):
+        if not value or not value.isascii() or not value.isdigit():
+            raise ValueError(f"{name} 必须是非负整数，当前为：{value!r}")
+        val = int(value)
+    else:
+        raise ValueError(f"{name} 必须是整数，当前为：{value!r}")
+    if not (min_val <= val <= max_val):
+        raise ValueError(f"{name} 超出允许范围 [{min_val}, {max_val}]：{val}")
+    return int(val)
+
+
+def build_tap_batch_shell_cmd(x: int, y: int, count: int, interval_ms: int) -> str:
+    """构造单次 `hdc shell` 批量连点 POSIX `/bin/sh` 命令（每步合并 stderr、校验退出码并回显完成标记）。
+
+    HarmonyOS toybox `/bin/sh` 实测不支持 `usleep`，支持浮点 `sleep 0.100`。
+    """
+    ix = _validate_strict_int(x, "x", min_val=0, max_val=16384)
+    iy = _validate_strict_int(y, "y", min_val=0, max_val=16384)
+    icount = _validate_strict_int(count, "count", min_val=1, max_val=200)
+    ims = _validate_strict_int(interval_ms, "interval_ms", min_val=MIN_CLICK_INTERVAL_MS, max_val=MAX_CLICK_INTERVAL_MS)
+    if icount == 1:
+        return f"uitest uiInput click {ix} {iy} 2>&1 && echo __XK_OK__ || exit 1"
+    delay = f"{ims / 1000.0:.3f}"
+    return (
+        f"i=0; while [ $i -lt {icount} ]; do "
+        f"uitest uiInput click {ix} {iy} 2>&1 && echo __XK_OK__ || exit 1; "
+        f"i=$((i+1)); "
+        f"if [ $i -lt {icount} ]; then sleep {delay} 2>&1 || exit 1; fi; "
+        f"done"
+    )
 
 
 def _coerce_fallback_screen(fallback: object) -> tuple[int, int]:
@@ -461,6 +522,7 @@ class HdcDevice:
         connection_mode: str = DEFAULT_CONNECTION_MODE,
         wireless_host: str = "",
         wireless_port: int = 0,
+        stop_event: threading.Event | None = None,
     ):
         self.hdc = "" if hdc_path is None else str(hdc_path).strip()
         self.target = "" if target is None else str(target).strip()
@@ -469,7 +531,32 @@ class HdcDevice:
         raw_host = "" if wireless_host is None else str(wireless_host)
         self.wireless_host = raw_host if is_valid_wireless_host(raw_host) else ""
         self.wireless_port = coerce_wireless_port(wireless_port, default=0)
+        self.stop_event: threading.Event | None = stop_event
+        self._thread_local = threading.local()
         self.last_shot_path: Path | None = None
+
+    def set_stop_event(self, stop_event: threading.Event | None) -> None:
+        """绑定或解绑可中断停止事件（用于秒级响应停止指令）。"""
+        self.stop_event = stop_event
+
+    @contextmanager
+    def _use_stop_event(self, stop_event: threading.Event | None):
+        """在当前线程作用域内透传局部 stop_event 至底层 _exec，兼容既有 _run/click 签名。"""
+        if stop_event is None:
+            yield
+            return
+        prev = getattr(self._thread_local, "stop_event", None)
+        self._thread_local.stop_event = stop_event
+        try:
+            yield
+        finally:
+            self._thread_local.stop_event = prev
+
+    def _effective_stop_event(self, stop_event: threading.Event | None = None) -> threading.Event | None:
+        if stop_event is not None:
+            return stop_event
+        scoped = getattr(self._thread_local, "stop_event", None)
+        return scoped if scoped is not None else self.stop_event
 
     def _resolve_connection_opts(
         self,
@@ -494,42 +581,148 @@ class HdcDevice:
             cmd += ["-t", self.target]
         return cmd
 
-    def _exec(self, cmd: list[str], timeout: float, binary: bool = False) -> tuple[int, str | bytes, str | bytes]:
+    @staticmethod
+    def _sanitize_cmd_for_log(cmd: list[str]) -> str:
+        """脱敏命令行参数中的设备序列号与无线调试地址，杜绝日志泄露明文。"""
+        args = list(cmd[1:]) if len(cmd) > 1 else list(cmd)
+        out: list[str] = []
+        i = 0
+        while i < len(args):
+            tok = str(args[i])
+            if tok in ("-t", "tconn") and i + 1 < len(args):
+                out.append(tok)
+                out.append(mask_serial(str(args[i + 1])))
+                i += 2
+                continue
+            out.append(tok)
+            i += 1
+        return " ".join(out)
+
+    @staticmethod
+    def _terminate_process(proc: subprocess.Popen) -> None:
+        """安全终止并回收子进程及管道，防止孤儿进程或句柄泄漏。"""
         try:
-            proc = subprocess.run(
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=0.35)
+                    except subprocess.TimeoutExpired:
+                        pass
+            try:
+                proc.communicate(timeout=0.2)
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                pass
+        except OSError:
+            pass
+        finally:
+            for stream in (proc.stdout, proc.stderr, proc.stdin):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def _exec(
+        self,
+        cmd: list[str],
+        timeout: float,
+        binary: bool = False,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> tuple[int, str | bytes, str | bytes]:
+        active_stop = self._effective_stop_event(stop_event)
+        if active_stop is not None and active_stop.is_set():
+            raise HdcStoppedError("收到停止指令，已立即中止 HDC 命令")
+        try:
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
-                timeout=timeout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-        except subprocess.TimeoutExpired as exc:
-            raise HdcError(f"HDC 命令超时：{' '.join(cmd[1:])}") from exc
         except OSError as exc:
             raise HdcError(f"无法执行 HDC：{exc}") from exc
-        out = proc.stdout if binary else proc.stdout.decode("utf-8", errors="replace")
-        err = proc.stderr if binary else proc.stderr.decode("utf-8", errors="replace")
-        return proc.returncode, out, err
 
-    def _run_raw(self, args: list[str], timeout: float | None = None, binary: bool = False):
+        eff_timeout = max(0.05, float(timeout))
+        deadline = time.monotonic() + eff_timeout
+        out_b = b""
+        err_b = b""
+        try:
+            while True:
+                if active_stop is not None and active_stop.is_set():
+                    self._terminate_process(proc)
+                    raise HdcStoppedError("收到停止指令，已立即中止 HDC 命令")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    self._terminate_process(proc)
+                    raise HdcTimeoutError(f"HDC 命令超时：{self._sanitize_cmd_for_log(cmd)}")
+                step = min(0.1, remaining)
+                try:
+                    out_b, err_b = proc.communicate(timeout=step)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            self._terminate_process(proc)
+            raise
+
+        out_b = out_b or b""
+        err_b = err_b or b""
+        out = out_b if binary else out_b.decode("utf-8", errors="replace")
+        err = err_b if binary else err_b.decode("utf-8", errors="replace")
+        return int(proc.returncode if proc.returncode is not None else 0), out, err
+
+    def _run_raw(
+        self,
+        args: list[str],
+        timeout: float | None = None,
+        binary: bool = False,
+        *,
+        stop_event: threading.Event | None = None,
+    ):
         cmd = [self.hdc] + args
-        rc, out, err = self._exec(cmd, timeout=timeout or self.timeout, binary=binary)
+        if stop_event is not None:
+            rc, out, err = self._exec(cmd, timeout=timeout or self.timeout, binary=binary, stop_event=stop_event)
+        else:
+            rc, out, err = self._exec(cmd, timeout=timeout or self.timeout, binary=binary)
         if rc != 0:
             if isinstance(out, str):
+                combined = "\n".join(p for p in (out, err) if p).strip()
                 msg = (err or out).strip()
             else:
-                msg = err.decode("utf-8", "replace").strip()
-            raise HdcError(msg or f"HDC 命令失败（退出码 {rc}）")
+                err_s = err.decode("utf-8", "replace")
+                combined = err_s.strip()
+                msg = combined
+            raise HdcError(msg or f"HDC 命令失败（退出码 {rc}）", output=combined)
         return out
 
-    def _run(self, args: list[str], timeout: float | None = None, binary: bool = False):
+    def _run(
+        self,
+        args: list[str],
+        timeout: float | None = None,
+        binary: bool = False,
+        *,
+        stop_event: threading.Event | None = None,
+    ):
         cmd = self._base() + args
-        rc, out, err = self._exec(cmd, timeout=timeout or self.timeout, binary=binary)
+        if stop_event is not None:
+            rc, out, err = self._exec(cmd, timeout=timeout or self.timeout, binary=binary, stop_event=stop_event)
+        else:
+            rc, out, err = self._exec(cmd, timeout=timeout or self.timeout, binary=binary)
         if rc != 0:
             if isinstance(out, str):
+                combined = "\n".join(p for p in (out, err) if p).strip()
                 msg = (err or out).strip()
             else:
-                msg = err.decode("utf-8", "replace").strip()
-            raise HdcError(msg or f"HDC 命令失败（退出码 {rc}）")
+                err_s = err.decode("utf-8", "replace")
+                combined = err_s.strip()
+                msg = combined
+            raise HdcError(msg or f"HDC 命令失败（退出码 {rc}）", output=combined)
         return out
 
     def connect_wireless(self, host: str, port: int, timeout: float = 10.0) -> WirelessActionResult:
@@ -542,6 +735,8 @@ class HdcDevice:
         endpoint = f"{clean_host}:{clean_port}"
         try:
             self.ensure_hdc()
+        except HdcStoppedError:
+            raise
         except HdcError as exc:
             return WirelessActionResult(
                 ok=False,
@@ -552,6 +747,8 @@ class HdcDevice:
 
         try:
             rc, out, err = self._exec([self.hdc, "tconn", endpoint], timeout=timeout)
+        except HdcStoppedError:
+            raise
         except HdcError as exc:
             return WirelessActionResult(
                 ok=False,
@@ -609,6 +806,8 @@ class HdcDevice:
         endpoint = f"{clean_host}:{clean_port}"
         try:
             self.ensure_hdc()
+        except HdcStoppedError:
+            raise
         except HdcError as exc:
             return WirelessActionResult(
                 ok=False,
@@ -619,6 +818,8 @@ class HdcDevice:
 
         try:
             rc, out, err = self._exec([self.hdc, "tconn", endpoint, "-remove"], timeout=timeout)
+        except HdcStoppedError:
+            raise
         except HdcError as exc:
             return WirelessActionResult(
                 ok=False,
@@ -657,6 +858,8 @@ class HdcDevice:
         """返回 [{serial, mode, state}]。"""
         try:
             out = self._run_raw(["list", "targets", "-v"], timeout=10)
+        except HdcStoppedError:
+            raise
         except HdcError:
             return []
         return parse_targets_output(out)
@@ -665,6 +868,8 @@ class HdcDevice:
         """执行 `hdc list targets -v` 并校验错误与空列表；异常时返回 HdcCheckResult。"""
         try:
             rc, out, err = self._exec([self.hdc, "list", "targets", "-v"], timeout=timeout)
+        except HdcStoppedError:
+            raise
         except HdcError as exc:
             return (
                 None,
@@ -726,6 +931,8 @@ class HdcDevice:
         """结构化检测 HDC 连接状态（支持 auto / usb / wireless 三模式，区分正常/无设备/离线未授权/HDC 异常）。"""
         try:
             self.ensure_hdc()
+        except HdcStoppedError:
+            raise
         except HdcError as exc:
             return HdcCheckResult(
                 status=HdcStatus.HDC_ERROR,
@@ -1010,6 +1217,8 @@ class HdcDevice:
                     [self.hdc, "-t", serial, "shell", "echo", "xk_ok"],
                     timeout=timeout,
                 )
+            except HdcStoppedError:
+                raise
             except HdcError as exc:
                 failures.append(
                     HdcCheckResult(
@@ -1100,6 +1309,8 @@ class HdcDevice:
         if serial:
             try:
                 self.ensure_hdc()
+            except HdcStoppedError:
+                raise
             except HdcError as exc:
                 return SleepTimeoutInfo(
                     ok=False,
@@ -1131,6 +1342,8 @@ class HdcDevice:
         for source, args in probes:
             try:
                 rc, out, err = self._exec([self.hdc] + args, timeout=timeout)
+            except HdcStoppedError:
+                raise
             except HdcError as exc:
                 last_error = str(exc)
                 continue
@@ -1169,6 +1382,8 @@ class HdcDevice:
         if serial:
             try:
                 self.ensure_hdc()
+            except HdcStoppedError:
+                raise
             except HdcError as exc:
                 return ScreenSizeInfo(
                     ok=False,
@@ -1205,6 +1420,8 @@ class HdcDevice:
         for source, args, parser in probes:
             try:
                 rc, out, err = self._exec([self.hdc] + args, timeout=timeout)
+            except HdcStoppedError:
+                raise
             except HdcError as exc:
                 last_error = str(exc)
                 continue
@@ -1272,15 +1489,117 @@ class HdcDevice:
         )
 
     # ---------- 输入 ----------
-    def click(self, x: int, y: int) -> None:
-        self._run(["shell", "uitest", "uiInput", "click", str(int(x)), str(int(y))], timeout=8)
+    def click(self, x: int, y: int, *, stop_event: threading.Event | None = None) -> None:
+        ix = _validate_strict_int(x, "x", min_val=0, max_val=16384)
+        iy = _validate_strict_int(y, "y", min_val=0, max_val=16384)
+        if stop_event is not None:
+            self._run(["shell", "uitest", "uiInput", "click", str(ix), str(iy)], timeout=8, stop_event=stop_event)
+        else:
+            self._run(["shell", "uitest", "uiInput", "click", str(ix), str(iy)], timeout=8)
 
-    def key_event(self, key: str) -> None:
-        self._run(["shell", "uitest", "uiInput", "keyEvent", key], timeout=8)
+    def tap(self, x: int, y: int, *, stop_event: threading.Event | None = None) -> None:
+        """click() 语义别名。"""
+        if stop_event is not None:
+            self.click(x, y, stop_event=stop_event)
+        else:
+            self.click(x, y)
 
-    def press_back(self) -> None:
+    def _interruptible_sleep(self, seconds: float, stop_event: threading.Event | None) -> bool:
+        dur = max(0.0, float(seconds))
+        if dur <= 0.0:
+            return bool(stop_event is not None and stop_event.is_set())
+        if stop_event is not None:
+            return bool(stop_event.wait(dur))
+        time.sleep(dur)
+        return False
+
+    def tap_batch(
+        self,
+        x: int,
+        y: int,
+        count: int,
+        interval_ms: int = 100,
+        *,
+        stop_event: threading.Event | None = None,
+        batch_size: int = 5,
+    ) -> int:
+        """在单次 `hdc shell` 中执行分批高速连点（支持低至 50~100ms 间隔），分批响应 stop_event 并在异常时回退单次 click()。"""
+        ix = _validate_strict_int(x, "x", min_val=0, max_val=16384)
+        iy = _validate_strict_int(y, "y", min_val=0, max_val=16384)
+        icount = _validate_strict_int(count, "count", min_val=0, max_val=500)
+        ims = _validate_strict_int(
+            interval_ms, "interval_ms", min_val=MIN_CLICK_INTERVAL_MS, max_val=MAX_CLICK_INTERVAL_MS
+        )
+        ibs = _validate_strict_int(batch_size, "batch_size", min_val=1, max_val=50)
+        if icount == 0:
+            return 0
+
+        done = 0
+        interval_sec = ims / 1000.0
+        with self._use_stop_event(stop_event):
+            while done < icount:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                chunk = min(ibs, icount - done)
+                if chunk == 1:
+                    self.click(ix, iy)
+                    done += 1
+                else:
+                    shell_cmd = build_tap_batch_shell_cmd(ix, iy, chunk, ims)
+                    chunk_timeout = max(8.0, chunk * (interval_sec + 0.45) + 6.0)
+                    try:
+                        out = self._run(["shell", shell_cmd], timeout=chunk_timeout)
+                        out_str = out if isinstance(out, str) else out.decode("utf-8", errors="replace")
+                        out_low = out_str.lower()
+                        if "[fail]" in out_low or "syntax error" in out_low or "unknown command" in out_low:
+                            raise HdcError(f"批量连点 shell 返回异常：{out_str.strip()}", output=out_str)
+                        ok_count = out_str.count("__XK_OK__")
+                        if 0 < ok_count < chunk:
+                            raise HdcError(
+                                f"批量连点仅部分完成（{ok_count}/{chunk}）",
+                                output=out_str,
+                            )
+                        done += chunk
+                    except HdcStoppedError:
+                        raise
+                    except HdcTimeoutError:
+                        # 命令超时无法确定远端已点击次数，绝不盲目重放整批，保守返回交由上层复检画面状态
+                        return done
+                    except HdcError as exc:
+                        # 非超时失败：按输出中的 __XK_OK__ 精确扣除已完成次数，仅补点剩余 chunk - completed 次
+                        completed = min(chunk, (exc.output or "").count("__XK_OK__"))
+                        done += completed
+                        remaining_in_chunk = chunk - completed
+                        for j in range(remaining_in_chunk):
+                            if stop_event is not None and stop_event.is_set():
+                                return done
+                            self.click(ix, iy)
+                            done += 1
+                            if j + 1 < remaining_in_chunk and self._interruptible_sleep(interval_sec, stop_event):
+                                return done
+                if done < icount and self._interruptible_sleep(interval_sec, stop_event):
+                    break
+        return done
+
+    def key_event(self, key: str, *, stop_event: threading.Event | None = None) -> None:
+        if stop_event is not None:
+            self._run(["shell", "uitest", "uiInput", "keyEvent", key], timeout=8, stop_event=stop_event)
+        else:
+            self._run(["shell", "uitest", "uiInput", "keyEvent", key], timeout=8)
+
+    def press_back(self, *, stop_event: threading.Event | None = None) -> None:
         """发送一次系统返回键（鸿蒙 uitest uiInput keyEvent Back）。"""
-        self.key_event("Back")
+        if stop_event is not None:
+            self.key_event("Back", stop_event=stop_event)
+        else:
+            self.key_event("Back")
+
+    def press_home(self, *, stop_event: threading.Event | None = None) -> None:
+        """发送一次系统主页键（鸿蒙 uitest uiInput keyEvent Home）。"""
+        if stop_event is not None:
+            self.key_event("Home", stop_event=stop_event)
+        else:
+            self.key_event("Home")
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, velocity: int = 1000) -> None:
         self._run(
@@ -1288,21 +1607,83 @@ class HdcDevice:
             timeout=10,
         )
 
-    def start_star(self) -> None:
+    def start_star(self, *, stop_event: threading.Event | None = None) -> None:
         """尝试启动 / 切回鸿蒙星空元服务。"""
-        self._run(["shell", "aa", "start", "-a", "EntryAbility", "-b", STAR_BUNDLE], timeout=12)
+        if stop_event is not None:
+            self._run(["shell", "aa", "start", "-a", "EntryAbility", "-b", STAR_BUNDLE], timeout=12, stop_event=stop_event)
+        else:
+            self._run(["shell", "aa", "start", "-a", "EntryAbility", "-b", STAR_BUNDLE], timeout=12)
 
-    def foreground_bundle(self) -> str:
+    def stop_star(
+        self,
+        *,
+        metrics: ScreenMetrics | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        """关闭鸿蒙星空元服务：优先 `aa force-stop`，失败且仍在鸿蒙星空前台时辅以关闭胶囊点击或 Home 兜底。"""
+        ev = self._effective_stop_event(stop_event)
+        if ev is not None and ev.is_set():
+            raise HdcStoppedError("收到停止指令，已中止关闭鸿蒙星空")
+
+        with self._use_stop_event(ev):
+            force_ok = False
+            try:
+                out = self._run(["shell", "aa", "force-stop", STAR_BUNDLE], timeout=10)
+                out_str = out if isinstance(out, str) else out.decode("utf-8", errors="replace")
+                low = out_str.lower()
+                force_ok = ("[fail]" not in low) and ("error" not in low)
+            except HdcStoppedError:
+                raise
+            except HdcError:
+                force_ok = False
+
+            if self._interruptible_sleep(0.5, ev):
+                raise HdcStoppedError("收到停止指令，已中止关闭鸿蒙星空")
+
+            fg = self.foreground_bundle()
+            # 无论 aa force-stop 是否报错，只要前台已明确处于其他非空应用/桌面，直接返回 True，严禁误点右上角胶囊
+            if (fg and fg != STAR_BUNDLE) or (force_ok and fg != STAR_BUNDLE):
+                return True
+
+            # 兜底 1：仅在仍停留在鸿蒙星空前台（或无法确认包名且 force-stop 失败）时点击右上角关闭胶囊
+            m = metrics or BASE_METRICS
+            cx, cy = STAR_CAPSULE_CLOSE_ANCHOR.to_px(m, clamp_safe=False)
+            try:
+                self.click(cx, cy)
+                if self._interruptible_sleep(0.6, ev):
+                    raise HdcStoppedError("收到停止指令，已中止关闭鸿蒙星空")
+                if self.foreground_bundle() != STAR_BUNDLE:
+                    return True
+            except HdcStoppedError:
+                raise
+            except HdcError:
+                pass
+
+            # 兜底 2：发送 Home 键退回桌面
+            try:
+                self.press_home()
+                if self._interruptible_sleep(0.5, ev):
+                    raise HdcStoppedError("收到停止指令，已中止关闭鸿蒙星空")
+                return self.foreground_bundle() != STAR_BUNDLE
+            except HdcStoppedError:
+                raise
+            except HdcError:
+                return force_ok
+
+    def foreground_bundle(self, *, stop_event: threading.Event | None = None) -> str:
         """通过 uitest dumpLayout 读取当前前台窗口包名（失败返回空串）。"""
         remote = "/data/local/tmp/xk_layout.json"
         try:
-            out = self._run(
-                ["shell", f"uitest dumpLayout -p {remote} >/dev/null 2>&1; cat {remote}; rm -f {remote}"],
-                timeout=10,
-            )
+            cmd_args = ["shell", f"uitest dumpLayout -p {remote} >/dev/null 2>&1; cat {remote}; rm -f {remote}"]
+            if stop_event is not None:
+                out = self._run(cmd_args, timeout=10, stop_event=stop_event)
+            else:
+                out = self._run(cmd_args, timeout=10)
             # 只做轻量正则，不解析整个树
             m = re.search(r'"bundleName"\s*:\s*"([^"]+)"', out)
             return m.group(1) if m else ""
+        except HdcStoppedError:
+            raise
         except HdcError:
             return ""
 
@@ -1322,11 +1703,12 @@ class HdcDevice:
                 raise HdcError("截图失败：未收到图片文件。")
             self.last_shot_path = local
         finally:
-            # 清理设备端临时文件
-            try:
-                self._run(["shell", "rm", "-f", remote], timeout=5)
-            except HdcError:
-                pass
+            # 清理设备端临时文件（收到停止信号时跳过额外 HDC 清理以保证秒停）
+            if not (self.stop_event is not None and self.stop_event.is_set()):
+                try:
+                    self._run(["shell", "rm", "-f", remote], timeout=5)
+                except HdcError:
+                    pass
         # 只保留最近 120 张截图，避免占满磁盘
         try:
             shots = sorted(SHOTS_DIR.glob("*.jpeg"), key=lambda p: p.stat().st_mtime)
@@ -1375,10 +1757,11 @@ class HdcDevice:
             except OSError as exc:
                 raise HdcError(f"解析截图文件失败：{exc}") from exc
             finally:
-                try:
-                    self._run(["shell", "rm", "-f", remote], timeout=5)
-                except HdcError:
-                    pass
+                if not (self.stop_event is not None and self.stop_event.is_set()):
+                    try:
+                        self._run(["shell", "rm", "-f", remote], timeout=5)
+                    except HdcError:
+                        pass
 
     def ensure_hdc(self) -> None:
         hdc_str = (self.hdc or "").strip()

@@ -7,13 +7,15 @@ from pathlib import Path
 
 from xingkong.config import (
     Config,
+    MAX_CLICK_INTERVAL_MS,
     MAX_KEEP_AWAKE_INTERVAL,
     MAX_MATURITY_SECONDS,
+    MIN_CLICK_INTERVAL_MS,
     MIN_KEEP_AWAKE_INTERVAL,
     MIN_MATURITY_SECONDS,
     VALID_CONNECTION_MODES,
 )
-from xingkong.device import HdcDevice, format_duration_cn, parse_wireless_endpoint
+from xingkong.device import HdcDevice, HdcStoppedError, format_duration_cn, parse_wireless_endpoint
 from xingkong.profiles import DeviceProfile, resolve_profile_arg
 from xingkong.templates import TEMPLATE_GROUPS, template_group_counts
 
@@ -164,7 +166,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"作物成熟时间（秒，范围 {MIN_MATURITY_SECONDS}~{MAX_MATURITY_SECONDS}）",
     )
     ap.add_argument("--interval", type=int, default=None, help="轮询间隔（秒）")
-    ap.add_argument("--click-ms", type=int, default=None, help="连点间隔（毫秒）")
+    ap.add_argument(
+        "--click-ms",
+        type=int,
+        default=None,
+        help=f"连点间隔（毫秒，范围 {MIN_CLICK_INTERVAL_MS}~{MAX_CLICK_INTERVAL_MS}）",
+    )
     ap.add_argument("--unlocked", type=int, default=None, help="已解锁地块数量")
     ap.add_argument("--keep-awake", action="store_true", help="开启防休眠/防锁屏保活（等待期间定时点击安全天空点）")
     ap.add_argument("--no-keep-awake", action="store_true", help="关闭防休眠/防锁屏保活")
@@ -195,6 +202,12 @@ def main(argv: list[str] | None = None) -> int:
     ):
         ap.error(
             f"--maturity 必须在 {MIN_MATURITY_SECONDS}~{MAX_MATURITY_SECONDS} 秒之间"
+        )
+    if args.click_ms is not None and not (
+        MIN_CLICK_INTERVAL_MS <= args.click_ms <= MAX_CLICK_INTERVAL_MS
+    ):
+        ap.error(
+            f"--click-ms 必须在 {MIN_CLICK_INTERVAL_MS}~{MAX_CLICK_INTERVAL_MS} 毫秒之间"
         )
     wireless_host = ""
     wireless_port = 0
@@ -267,21 +280,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.unlocked is not None:
         engine.unlocked_count = args.unlocked
 
-    if args.collect_friend:
-        engine.stop_event.clear()
-        engine.connect()
-        engine.collect_current_friend()
-        return 0
-    if args.tour_friends is not None:
-        engine.tour_friends(args.tour_friends)
-        return 0
-    if args.once:
-        ok = engine.run_once()
-        return 0 if ok else 1
     try:
+        if args.collect_friend:
+            engine.stop_event.clear()
+            engine.connect()
+            engine.collect_current_friend()
+            return 0
+        if args.tour_friends is not None:
+            engine.tour_friends(args.tour_friends)
+            return 0
+        if args.once:
+            ok = engine.run_once()
+            return 0 if ok else 1
         engine.run_forever()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, HdcStoppedError):
         engine.stop()
+        print("收到停止指令，已立即中止")
+        return 0
     return 0
 
 

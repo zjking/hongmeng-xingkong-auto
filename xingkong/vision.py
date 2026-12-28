@@ -397,9 +397,154 @@ class Vision:
         )
 
     # ---------- 页面 / 弹层状态识别 ----------
+    def detect_seedbar_dock(self, img_bgr: np.ndarray) -> MatchResult:
+        """基于底部半透明圆角玻璃容器四边细边框、暗玻璃内外对比度与外围纹理的快速几何检测（<3ms）。
+
+        同时守卫高纹理噪点（边框细度 + 峰/内带梯度比）、他 App 亮色/线框卡片（暗玻璃内外亮度差）
+        与纯色底暗卡片（外围场景纹理标准差），避免非游戏界面误判 seedbar=True。
+        """
+        norm = self._coerce_bgr_uint8(img_bgr)
+        if norm is None:
+            return MatchResult(found=False)
+        h, w = norm.shape[:2]
+        if h < 200 or w < 200:
+            return MatchResult(found=False)
+        metrics = ScreenMetrics(w, h)
+        x0, y0, x1, y1 = metrics.bottom_band_roi(
+            0.11, 0.89, top_dist_from_bottom_base=465, bottom_dist_from_bottom_base=165
+        )
+        box = norm[y0:y1, x0:x1]
+        if box.shape[0] < 36 or box.shape[1] < 60:
+            return MatchResult(found=False)
+
+        gray = cv2.cvtColor(box, cv2.COLOR_BGR2GRAY)
+        if float(gray.std()) < 12.0:
+            return MatchResult(found=False)
+
+        # 内部明暗分布守卫：真实种子栏是暗玻璃底托（p30 <= 135）叠加亮图标/标签（p80 - p30 >= 25）
+        p30 = float(np.percentile(gray, 30))
+        p80 = float(np.percentile(gray, 80))
+        if p30 > 135.0 or (p80 - p30) < 25.0:
+            return MatchResult(found=False)
+
+        band_h = max(8, min(gray.shape[0] // 3, int(round(40 * metrics.scale))))
+        gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+        top_row_cov = (gy[:band_h, :] > 28.0).mean(axis=1)
+        bot_row_cov = (gy[-band_h:, :] > 28.0).mean(axis=1)
+        top_cov = float(top_row_cov.max())
+        bot_cov = float(bot_row_cov.max())
+        if top_cov < 0.78 or bot_cov < 0.78:
+            return MatchResult(found=False, rejected_score=min(top_cov, bot_cov))
+
+        # 边框线细度守卫：真实细边仅占极少数行，高纹理噪点会整带超阈值
+        top_thick = float((top_row_cov > 0.55).mean())
+        bot_thick = float((bot_row_cov > 0.55).mean())
+        if top_thick > 0.45 or bot_thick > 0.45:
+            return MatchResult(found=False, rejected_score=min(top_cov, bot_cov))
+
+        top_peak_y = int(top_row_cov.argmax())
+        bot_peak_y = gray.shape[0] - band_h + int(bot_row_cov.argmax())
+        pad_in1 = max(4, int(round(8 * metrics.scale)))
+        pad_in2 = max(pad_in1 + 4, int(round(24 * metrics.scale)))
+        top_inner = gy[min(gray.shape[0] - 1, top_peak_y + pad_in1) : min(gray.shape[0], top_peak_y + pad_in2), :]
+        # 顶边内侧为干净暗玻璃留白，峰/内带梯度比恒 >= 20（噪点图 ~1.0）；底边内侧紧贴数量角标，由 bot_thick 细度守卫
+        top_ratio = float(gy[top_peak_y, :].mean()) / max(1.0, float(top_inner.mean()) if top_inner.size else 1.0)
+        if top_ratio < 2.2:
+            return MatchResult(found=False, rejected_score=min(top_cov, bot_cov))
+
+        # 左右细边框覆盖率与细度守卫
+        full_gray = cv2.cvtColor(norm, cv2.COLOR_BGR2GRAY)
+        pad_v = max(6, int(round(30 * metrics.scale)))
+        vy0 = min(y1 - 2, y0 + pad_v)
+        vy1 = max(vy0 + 2, y1 - pad_v)
+        gx = np.abs(cv2.Sobel(full_gray[vy0:vy1, :], cv2.CV_32F, 1, 0, ksize=3))
+        lx0, lx1 = max(0, int(round(w * 0.07))), min(w, int(round(w * 0.11)))
+        rx0, rx1 = max(0, int(round(w * 0.89))), min(w, int(round(w * 0.93)))
+        if lx1 <= lx0 or rx1 <= rx0:
+            return MatchResult(found=False)
+        l_col_cov = (gx[:, lx0:lx1] > 24.0).mean(axis=0)
+        r_col_cov = (gx[:, rx0:rx1] > 24.0).mean(axis=0)
+        left_cov = float(l_col_cov.max())
+        right_cov = float(r_col_cov.max())
+        left_thick = float((l_col_cov > 0.55).mean())
+        right_thick = float((r_col_cov > 0.55).mean())
+        min_edge = min(top_cov, bot_cov, left_cov, right_cov)
+        if left_cov < 0.72 or right_cov < 0.72 or left_thick > 0.50 or right_thick > 0.50:
+            return MatchResult(found=False, rejected_score=float(min_edge))
+
+        # 暗玻璃内外亮度对比 + 外围真实花园纹理守卫（过滤他 App 亮卡片/线框盒/纯色底暗卡片）
+        ext_h = max(6, int(round(16 * metrics.scale)))
+        gap = max(2, int(round(4 * metrics.scale)))
+        y_top_abs = y0 + top_peak_y
+        y_bot_abs = y0 + bot_peak_y
+        ext_top = full_gray[max(0, y_top_abs - gap - ext_h) : max(1, y_top_abs - gap), x0:x1]
+        in_top = full_gray[min(h - 1, y_top_abs + gap) : min(h, y_top_abs + gap + ext_h), x0:x1]
+        in_bot = full_gray[max(0, y_bot_abs - gap - ext_h) : max(1, y_bot_abs - gap), x0:x1]
+        ext_bot = full_gray[min(h - 1, y_bot_abs + gap) : min(h, y_bot_abs + gap + ext_h), x0:x1]
+        if ext_top.size < 40 or in_top.size < 40 or in_bot.size < 40 or ext_bot.size < 40:
+            return MatchResult(found=False, rejected_score=float(min_edge))
+
+        top_diff = float(np.median(ext_top)) - float(np.median(in_top))
+        bot_diff = float(np.median(ext_bot)) - float(np.median(in_bot))
+        if top_diff < 15.0 or bot_diff < 15.0:
+            return MatchResult(found=False, rejected_score=float(min_edge))
+        if float(ext_top.std()) < 6.0 or float(ext_bot.std()) < 6.0:
+            return MatchResult(found=False, rejected_score=float(min_edge))
+
+        cx = (x0 + x1) // 2
+        cy = (y0 + y1) // 2
+        return MatchResult(
+            found=True,
+            center=(cx, cy),
+            bbox=(x0, y0, x1, y1),
+            score=float(min_edge),
+            mode="dock",
+            scale=1.0,
+            template_name="seedbar_dock",
+        )
+
     def detect_state(self, img_bgr: np.ndarray) -> dict:
+        norm = self._coerce_bgr_uint8(img_bgr)
+        if norm is None:
+            empty = MatchResult(found=False)
+            return {
+                "garden": False,
+                "go_score": 0.0,
+                "go_color_score": 0.0,
+                "go_rejected_score": 0.0,
+                "go_center": None,
+                "garden_mode": "none",
+                "garden_template": "",
+                "basket": False,
+                "basket_score": 0.0,
+                "basket_rejected_score": 0.0,
+                "basket_center": None,
+                "basket_mode": "none",
+                "seedbar": False,
+                "seedbar_score": 0.0,
+                "seedbar_rejected_score": 0.0,
+                "seedbar_center": None,
+                "seedbar_mode": "none",
+                "clean": False,
+                "screen_size": (0, 0),
+                "matches": {
+                    "garden": empty,
+                    "basket": empty,
+                    "seedbar": empty,
+                },
+            }
+        img_bgr = norm
         h, w = img_bgr.shape[:2]
         metrics = ScreenMetrics(w, h)
+
+        # 自家花园：右下角“好友”按钮（支持多皮肤 + 换皮降级）
+        friend_roi = metrics.bottom_band_roi(0.74, 1.00, top_dist_from_bottom_base=650, bottom_dist_from_bottom_base=0)
+        garden_res = self.match_multi(
+            img_bgr,
+            group="friend_button",
+            region=friend_roi,
+            scales=self.ui_scales,
+        )
 
         # 使用底部等比 ROI，在 16:9 与 20:9 等异宽高比下均不截断底部按钮
         basket_roi = metrics.bottom_band_roi(0.18, 0.82, top_dist_from_bottom_base=650, bottom_dist_from_bottom_base=0)
@@ -411,27 +556,57 @@ class Vision:
             color_threshold=max(self.color_threshold, 0.74),
         )
 
-        # 种子栏：匹配 crops/* 与 seedbar* 模板池（始终遵循 self.dir）
+        # 种子栏：优先原生尺度彩色匹配（杜绝 13 模板 x 8 尺度 x 3 级降级导致单次 detect_state 耗时 14~17 秒）
+        # 当非花园且非收获篮时，叠加快速玻璃容器几何检测，确保滑到未解锁灰态页/新作物页也能准确识别 seedbar=True。
         seed_roi = metrics.bottom_band_roi(0.02, 0.98, top_dist_from_bottom_base=620, bottom_dist_from_bottom_base=0)
         seed_paths = self.pool.list_group_paths("crops") + self.pool.list_group_paths("seedbar")
         if not seed_paths:
             seed_paths = all_seed_template_paths(templates_dir=self.dir)
+        seed_thr = max(self.color_threshold, 0.74)
         seed_res = self.match_multi(
             img_bgr,
             paths=seed_paths,
             region=seed_roi,
-            scales=self.ui_scales,
-            color_threshold=max(self.color_threshold, 0.74),
+            scales=(1.0,),
+            color_threshold=seed_thr,
+            allow_fallback=False,
         )
-
-        # 自家花园：右下角“好友”按钮（支持多皮肤 + 换皮降级）
-        friend_roi = metrics.bottom_band_roi(0.74, 1.00, top_dist_from_bottom_base=650, bottom_dist_from_bottom_base=0)
-        garden_res = self.match_multi(
-            img_bgr,
-            group="friend_button",
-            region=friend_roi,
-            scales=self.ui_scales,
-        )
+        if seed_res.found and seed_res.bbox is not None and seed_res.template_name:
+            # 叠加色彩保真复核，避免外部 App 暗底白圆/纯色图标与浅色种子模板产生高亮度伪相关
+            matched_p = next((p for p in seed_paths if p.name == seed_res.template_name), None)
+            if matched_p is not None:
+                bx0, by0, bx1, by1 = seed_res.bbox
+                patch = img_bgr[max(0, by0) : min(h, by1), max(0, bx0) : min(w, bx1)]
+                tpl_bgr = self.pool.get_scaled_from_path(matched_p, screen_w=w, scale=seed_res.scale, mode="bgr")
+                if tpl_bgr is not None:
+                    cd, hsc = self._seed_color_fidelity(patch, tpl_bgr)
+                    if cd > self.SEED_MAX_CHROMA_DIFF or hsc < self.SEED_MIN_HS_CORR:
+                        seed_res = self._miss_from(seed_res, color_score=seed_res.color_score)
+        if not seed_res.found and (not garden_res.found) and (not basket_res.found):
+            dock_res = self.detect_seedbar_dock(img_bgr)
+            if dock_res.found:
+                seed_res = dock_res
+            else:
+                extra_scales = tuple(s for s in self.ui_scales if abs(s - 1.0) > 1e-4)
+                if extra_scales:
+                    quick_paths = self.pool.list_group_paths("seedbar")
+                    if self.cfg is not None:
+                        target_p = seed_template_path(self.cfg.crop_name, templates_dir=self.dir)
+                        if target_p.is_file() and target_p not in quick_paths:
+                            quick_paths = [target_p] + quick_paths
+                    if not quick_paths and seed_paths:
+                        quick_paths = seed_paths[:2]
+                    if quick_paths:
+                        extra_res = self.match_multi(
+                            img_bgr,
+                            paths=quick_paths,
+                            region=seed_roi,
+                            scales=extra_scales,
+                            color_threshold=seed_thr,
+                            allow_fallback=False,
+                        )
+                        if extra_res.found:
+                            seed_res = extra_res
 
         garden = bool(garden_res.found)
         basket_open = bool(basket_res.found)
@@ -572,12 +747,32 @@ class Vision:
         roi = metrics.bottom_band_roi(0.72, 1.00, top_dist_from_bottom_base=1100, bottom_dist_from_bottom_base=220)
         return self.match_multi(img_bgr, group="go_home", region=roi, scales=self.ui_scales)
 
-    def find_popup_close(self, img_bgr: np.ndarray) -> MatchResult:
-        """在安全可视区内查找弹窗关闭按钮（popup_close* 模板池）。"""
-        h, w = img_bgr.shape[:2]
+    def find_popup_close(self, img_bgr: np.ndarray, *, fast_only: bool = False) -> MatchResult:
+        """在安全可视区内查找弹窗关闭按钮（popup_close* 模板池，优先原生尺度快速命中）。
+
+        `fast_only=True` 仅执行原生尺度严格彩色快路径，避免重启冷启动轮询期每 2s 全降级扫描耗时。
+        """
+        norm = self._coerce_bgr_uint8(img_bgr)
+        if norm is None:
+            return MatchResult(found=False)
+        h, w = norm.shape[:2]
         metrics = ScreenMetrics(w, h)
         roi = (0, metrics.top_safe_y, w, metrics.bottom_safe_y)
-        return self.match_multi(img_bgr, group="popup_close", region=roi, scales=self.ui_scales)
+        fast = self.match_multi(
+            norm,
+            group="popup_close",
+            region=roi,
+            scales=(1.0,),
+            allow_fallback=False,
+        )
+        if fast.found or fast_only:
+            return fast
+        return self.match_multi(
+            norm,
+            group="popup_close",
+            region=roi,
+            scales=(1.0, 0.85, 1.15),
+        )
 
     # ---------- 成熟向日葵检测 ----------
     @staticmethod
@@ -697,6 +892,58 @@ class Vision:
             _, _, _, loc = cv2.minMaxLoc(sub)
             cx, cy = xx0 + loc[0], yy0 + loc[1]
         return int(round(cx)), int(round(cy))
+
+    def find_plot_candidates(self, img_bgr: np.ndarray, max_points: int = 10) -> list[tuple[int, int]]:
+        """在已解锁地块大区域内定位多个候选点击点，优先返回纯土壤最大内接圆中心（空地自动排第一，避开地块四向接缝）。"""
+        norm = self._coerce_bgr_uint8(img_bgr)
+        if norm is None:
+            return []
+        h, w = norm.shape[:2]
+        metrics = ScreenMetrics(w, h)
+        mask = self.soil_mask(norm)
+        k = max(3, int(round(9 * metrics.scale)) | 1)
+        closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(closed, 8)
+        if n <= 1:
+            return []
+        idx = max(range(1, n), key=lambda i: stats[i, cv2.CC_STAT_AREA])
+        min_area = max(3000, int(round(30000 * metrics.scale * metrics.height_scale)))
+        if stats[idx, cv2.CC_STAT_AREA] < min_area:
+            return []
+        field_region = (labels == idx).astype(np.uint8)
+
+        hsv = cv2.cvtColor(norm, cv2.COLOR_BGR2HSV)
+        hh, ss, vv = cv2.split(hsv)
+        # 仅保留地块大区域内的纯亮棕土壤（排除暗色缝隙与绿色/彩色植物，避免点中接缝或已种满苗株）
+        pure_soil = (
+            (hh >= 10)
+            & (hh < 24)
+            & (ss > 80)
+            & (vv >= 95)
+            & (vv < 200)
+            & (field_region > 0)
+        ).astype(np.uint8)
+        ok_size = max(3, int(round(5 * metrics.scale)) | 1)
+        pure_soil = cv2.morphologyEx(pure_soil, cv2.MORPH_OPEN, np.ones((ok_size, ok_size), np.uint8))
+        dist = cv2.distanceTransform(pure_soil, cv2.DIST_L2, 5)
+
+        work = dist.copy()
+        peaks: list[tuple[int, int]] = []
+        rad = max(28, int(round(75 * metrics.scale)))
+        min_radius = max(8.0, 12.0 * metrics.scale)
+        margin = max(12, int(round(20 * metrics.scale)))
+        limit = max(1, int(max_points))
+        for _ in range(limit * 2):
+            _, mx, _, loc = cv2.minMaxLoc(work)
+            if not math.isfinite(mx) or mx < min_radius:
+                break
+            px, py = int(loc[0]), int(loc[1])
+            cv2.circle(work, (px, py), rad, 0.0, -1)
+            if margin < px < w - margin and metrics.top_safe_y < py < metrics.bottom_safe_y - margin:
+                peaks.append((px, py))
+                if len(peaks) >= limit:
+                    break
+        return peaks
 
     # ---------- 好友花园 ----------
     @staticmethod
