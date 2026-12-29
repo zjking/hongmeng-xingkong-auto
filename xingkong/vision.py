@@ -299,6 +299,7 @@ class Vision:
         gray_threshold: float | None = None,
         edge_threshold: float | None = None,
         fallback_margin: float | None = None,
+        edge_margin: float | None = None,
         allow_fallback: bool = True,
         screen_w: int | None = None,
     ) -> MatchResult:
@@ -322,6 +323,7 @@ class Vision:
         g_thr = self.gray_threshold if gray_threshold is None else float(gray_threshold)
         e_thr = self.edge_threshold if edge_threshold is None else float(edge_threshold)
         m_thr = self.fallback_margin if fallback_margin is None else float(fallback_margin)
+        e_m_thr = m_thr if edge_margin is None else float(edge_margin)
 
         # Tier 1: Color (BGR)
         color_entries: list[tuple[str, float, np.ndarray]] = []
@@ -368,7 +370,7 @@ class Vision:
                 if arr is not None:
                     edge_entries.append((p.name, float(sc), arr))
         passed_e, best_e = self._run_tier(
-            roi_edge, (x0, y0), edge_entries, mode="edge", threshold=e_thr, require_margin=m_thr
+            roi_edge, (x0, y0), edge_entries, mode="edge", threshold=e_thr, require_margin=e_m_thr
         )
         if passed_e is not None:
             passed_e.color_score = raw_color_score
@@ -503,6 +505,169 @@ class Vision:
             template_name="seedbar_dock",
         )
 
+    # 花园“好友”按钮降级与防弹窗暗遮罩交叉核验阈值：
+    # 实测全部合法花园与 7 档换皮（含 720p~1440p、0.8x~1.5x 反色换皮）：
+    #   edge>=0.846, margin>=0.72, grad_corr>=0.894, |gray_corr|>=0.865, lum_ratio>=0.62
+    # 实测背包/图鉴暗遮罩弹窗（含 1.0x~1.5x 增亮对抗）：
+    #   原图 edge<=0.518, lum_ratio<=0.39; 即使增亮至 edge=0.74~0.79，仍有 grad_corr<=0.631, |gray_corr|<=0.392
+    FRIEND_EDGE_MIN_SCORE = 0.72
+    FRIEND_EDGE_MIN_MARGIN = 0.15
+    FRIEND_EDGE_MIN_GRAD_CORR = 0.72
+    FRIEND_EDGE_MIN_ABS_GRAY_CORR = 0.55
+    FRIEND_EDGE_MIN_LUM_RATIO = 0.48
+    FRIEND_DIM_MIN_LUM_RATIO = 0.45
+    FRIEND_DIM_MIN_PATCH_MEAN = 65.0
+    FRIEND_DIM_REF_TPL_MEAN = 100.0
+
+    @staticmethod
+    def _coerce_gray_or_bgr_uint8(img: object) -> np.ndarray | None:
+        """校验图像为非空 2D 灰度 uint8 或 3/4 通道 BGR/BGRA uint8（4 通道自动裁 Alpha），异常返回 None。"""
+        if not isinstance(img, np.ndarray) or img.size == 0 or img.dtype != np.uint8:
+            return None
+        if img.ndim == 2:
+            if img.shape[0] <= 0 or img.shape[1] <= 0:
+                return None
+            return img
+        return Vision._coerce_bgr_uint8(img)
+
+    @staticmethod
+    def _safe_finite_float(value: object) -> float | None:
+        """安全解析有限浮点数，拒绝 None / bool / NaN / Inf / 非法类型。"""
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            num = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return num if math.isfinite(num) else None
+
+    def _verify_friend_button_not_dimmed(
+        self,
+        img_bgr: np.ndarray,
+        res: MatchResult,
+        tpl_paths: Sequence[Path],
+    ) -> bool:
+        """过滤模态弹窗暗色半透明遮罩下透出的极暗“好友”按钮（不拦截合法暗色皮肤或自定义暗色模板）。"""
+        norm = self._coerce_gray_or_bgr_uint8(img_bgr)
+        if norm is None or res is None or not res.found or res.bbox is None or not res.template_name:
+            return False
+        scale = self._safe_finite_float(res.scale)
+        if scale is None or scale <= 0.0:
+            return False
+        h, w = norm.shape[:2]
+        bx0, by0, bx1, by1 = _clamp_region(norm.shape, res.bbox)
+        if bx1 <= bx0 or by1 <= by0:
+            return False
+        patch = norm[by0:by1, bx0:bx1]
+        if patch.size == 0:
+            return False
+        tpl_p = next((p for p in tpl_paths if p.name == res.template_name), None)
+        if tpl_p is None:
+            return True
+        tpl_gray = self.pool.get_scaled_from_path(tpl_p, screen_w=w, scale=scale, mode="gray")
+        if tpl_gray is None or tpl_gray.size == 0:
+            return True
+        patch_gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY) if patch.ndim == 3 else patch
+        tpl_mean = float(tpl_gray.mean())
+        patch_mean = float(patch_gray.mean())
+        if not (math.isfinite(tpl_mean) and math.isfinite(patch_mean)):
+            return False
+        # 暗遮罩亮度守卫（使用 and 联合判定）：
+        # - 仅当模板本身为亮模板（tpl_mean >= 100）且命中区域同时满足绝对亮度偏暗（< 65）与相对亮度骤降（ratio < 0.45）时拦截；
+        # - 使用 and 确保 0.45x~0.75x 暗色/夜间换皮及自定义暗模板不被误杀；
+        # - 边界：对于无模糊且 dim >= 0.45 且未收录关闭按钮的极浅暗遮罩，可通过「采图补模板」补充关闭模板或暗模板适配。
+        if tpl_mean >= self.FRIEND_DIM_REF_TPL_MEAN:
+            if (
+                patch_mean < self.FRIEND_DIM_MIN_PATCH_MEAN
+                and (patch_mean / max(1.0, tpl_mean)) < self.FRIEND_DIM_MIN_LUM_RATIO
+            ):
+                return False
+        return True
+
+    def _verify_friend_button_edge(
+        self,
+        img_bgr: np.ndarray,
+        res: MatchResult,
+        tpl_paths: Sequence[Path],
+    ) -> bool:
+        """对 `friend_button` 的 `mode=edge` 降级命中执行双维度结构交叉核验与暗遮罩守卫。
+
+        1. 边缘阈值与次优峰间隔：`score >= max(edge_threshold, 0.72)` 且 `margin >= max(fallback_margin, 0.15)`（拒绝 NaN/Inf/None/bool）；
+        2. 暗遮罩亮度守卫（与 `_verify_friend_button_not_dimmed` 统一使用 `and` 联合判定）：拦截亮模板在暗遮罩下的极暗透底，同时放行 `invert_reskin * 0.75` 等合法暗色反色换皮；
+        3. 绝对灰度相关性（允许正/负相关以兼容反色换皮，过滤模糊遮罩与随机线条）：`|gray_corr| >= 0.55`；
+        4. Sobel 梯度幅值相关性（对换色与亮度反转均不变）：`grad_corr >= 0.72`。
+        """
+        norm = self._coerce_gray_or_bgr_uint8(img_bgr)
+        if norm is None or res is None or not res.found or res.bbox is None or not res.template_name:
+            return False
+        score = self._safe_finite_float(res.score)
+        margin = self._safe_finite_float(res.margin)
+        scale = self._safe_finite_float(res.scale)
+        if score is None or margin is None or scale is None or scale <= 0.0:
+            return False
+        min_score = max(self.edge_threshold, self.FRIEND_EDGE_MIN_SCORE)
+        min_margin = max(self.fallback_margin, self.FRIEND_EDGE_MIN_MARGIN)
+        if score < min_score or margin < min_margin:
+            return False
+
+        h, w = norm.shape[:2]
+        bx0, by0, bx1, by1 = _clamp_region(norm.shape, res.bbox)
+        if bx1 - bx0 < 4 or by1 - by0 < 4:
+            return False
+        patch = norm[by0:by1, bx0:bx1]
+        tpl_p = next((p for p in tpl_paths if p.name == res.template_name), None)
+        if tpl_p is None:
+            return False
+        tpl_gray = self.pool.get_scaled_from_path(tpl_p, screen_w=w, scale=scale, mode="gray")
+        if tpl_gray is None or tpl_gray.shape[0] < 4 or tpl_gray.shape[1] < 4:
+            return False
+
+        patch_gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY) if patch.ndim == 3 else patch
+        if patch_gray.shape != tpl_gray.shape:
+            patch_gray = cv2.resize(
+                patch_gray,
+                (tpl_gray.shape[1], tpl_gray.shape[0]),
+                interpolation=cv2.INTER_AREA,
+            )
+
+        # 暗遮罩亮度守卫（与 _verify_friend_button_not_dimmed 统一为 and 联合判定）：
+        # - 允许 invert_reskin * 0.75（patch_mean≈72.2 >= 65, ratio≈0.468）等合法暗色反色换皮正常通过；
+        # - 增亮对抗弹窗（gain 1.15~1.50）由下方 |gray_corr| >= 0.55 与 Sobel grad_corr >= 0.72 彻底拦截；
+        # - 边界：对于无模糊且 dim >= 0.45 的未收录无 X 暗遮罩，需配合「采图补模板」补充关闭模板或暗模板适配。
+        tpl_mean = float(tpl_gray.mean())
+        patch_mean = float(patch_gray.mean())
+        if not (math.isfinite(tpl_mean) and math.isfinite(patch_mean)):
+            return False
+        if tpl_mean >= self.FRIEND_DIM_REF_TPL_MEAN:
+            if (
+                patch_mean < self.FRIEND_DIM_MIN_PATCH_MEAN
+                and (patch_mean / max(1.0, tpl_mean)) < self.FRIEND_EDGE_MIN_LUM_RATIO
+            ):
+                return False
+
+        # 绝对灰度相关（正相关兼容普通换皮，负相关兼容反色换皮）
+        try:
+            raw_gray_corr = float(cv2.matchTemplate(patch_gray, tpl_gray, cv2.TM_CCOEFF_NORMED)[0, 0])
+        except cv2.error:
+            return False
+        if not math.isfinite(raw_gray_corr) or abs(raw_gray_corr) < self.FRIEND_EDGE_MIN_ABS_GRAY_CORR:
+            return False
+
+        # Sobel 梯度幅值相关（对色相偏移与亮度翻转保持高相关，能稳定剔除模糊透底与线条误检）
+        gx_p = cv2.Sobel(patch_gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy_p = cv2.Sobel(patch_gray, cv2.CV_32F, 0, 1, ksize=3)
+        mag_p = cv2.magnitude(gx_p, gy_p)
+        gx_t = cv2.Sobel(tpl_gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy_t = cv2.Sobel(tpl_gray, cv2.CV_32F, 0, 1, ksize=3)
+        mag_t = cv2.magnitude(gx_t, gy_t)
+        try:
+            grad_corr = float(cv2.matchTemplate(mag_p, mag_t, cv2.TM_CCOEFF_NORMED)[0, 0])
+        except cv2.error:
+            return False
+        if not math.isfinite(grad_corr) or grad_corr < self.FRIEND_EDGE_MIN_GRAD_CORR:
+            return False
+        return True
+
     def detect_state(self, img_bgr: np.ndarray) -> dict:
         norm = self._coerce_bgr_uint8(img_bgr)
         if norm is None:
@@ -525,26 +690,83 @@ class Vision:
                 "seedbar_rejected_score": 0.0,
                 "seedbar_center": None,
                 "seedbar_mode": "none",
+                "popup_close": False,
+                "popup_close_score": 0.0,
+                "popup_close_center": None,
+                "popup_close_mode": "none",
+                "popup_close_template": "",
                 "clean": False,
                 "screen_size": (0, 0),
                 "matches": {
                     "garden": empty,
                     "basket": empty,
                     "seedbar": empty,
+                    "popup_close": empty,
                 },
             }
         img_bgr = norm
         h, w = img_bgr.shape[:2]
         metrics = ScreenMetrics(w, h)
 
-        # 自家花园：右下角“好友”按钮（支持多皮肤 + 换皮降级）
+        # 修复 A（弹窗优先排除）：宣布干净花园前先执行原生尺度快速弹窗关闭按钮检测；
+        # 一旦命中背包/图鉴/探索日志等弹窗关闭按钮，直接判为非干净花园并透传命中坐标供自动关闭复用，避免重复扫图。
+        popup_res = self.find_popup_close(img_bgr, fast_only=True)
+        if popup_res.found and (
+            popup_res.center is None or metrics.is_in_avoidance_zone(*popup_res.center)
+        ):
+            popup_res = self._miss_from(popup_res, color_score=popup_res.color_score)
+        if popup_res.found:
+            empty = MatchResult(found=False)
+            return {
+                "garden": False,
+                "go_score": 0.0,
+                "go_color_score": 0.0,
+                "go_rejected_score": 0.0,
+                "go_center": None,
+                "garden_mode": "none",
+                "garden_template": "",
+                "basket": False,
+                "basket_score": 0.0,
+                "basket_rejected_score": 0.0,
+                "basket_center": None,
+                "basket_mode": "none",
+                "seedbar": False,
+                "seedbar_score": 0.0,
+                "seedbar_rejected_score": 0.0,
+                "seedbar_center": None,
+                "seedbar_mode": "none",
+                "popup_close": True,
+                "popup_close_score": float(popup_res.score),
+                "popup_close_center": popup_res.center,
+                "popup_close_mode": popup_res.mode,
+                "popup_close_template": popup_res.template_name,
+                "clean": False,
+                "screen_size": (w, h),
+                "matches": {
+                    "garden": empty,
+                    "basket": empty,
+                    "seedbar": empty,
+                    "popup_close": popup_res,
+                },
+            }
+
+        # 自家花园：右下角“好友”按钮（支持多皮肤 + 收紧版换皮降级与暗遮罩/梯度结构交叉守卫）
         friend_roi = metrics.bottom_band_roi(0.74, 1.00, top_dist_from_bottom_base=650, bottom_dist_from_bottom_base=0)
+        friend_paths = self._collect_template_paths(group="friend_button")
         garden_res = self.match_multi(
             img_bgr,
-            group="friend_button",
+            paths=friend_paths,
             region=friend_roi,
             scales=self.ui_scales,
+            edge_threshold=max(self.edge_threshold, self.FRIEND_EDGE_MIN_SCORE),
+            edge_margin=max(self.fallback_margin, self.FRIEND_EDGE_MIN_MARGIN),
         )
+        if garden_res.found:
+            if garden_res.mode == "edge":
+                if not self._verify_friend_button_edge(img_bgr, garden_res, friend_paths):
+                    garden_res = self._miss_from(garden_res, color_score=garden_res.color_score)
+            elif not self._verify_friend_button_not_dimmed(img_bgr, garden_res, friend_paths):
+                garden_res = self._miss_from(garden_res, color_score=garden_res.color_score)
 
         # 使用底部等比 ROI，在 16:9 与 20:9 等异宽高比下均不截断底部按钮
         basket_roi = metrics.bottom_band_roi(0.18, 0.82, top_dist_from_bottom_base=650, bottom_dist_from_bottom_base=0)
@@ -611,6 +833,7 @@ class Vision:
         garden = bool(garden_res.found)
         basket_open = bool(basket_res.found)
         seedbar_open = bool(seed_res.found)
+        popup_open = bool(popup_res.found)
         return {
             "garden": garden,
             "go_score": float(garden_res.score),
@@ -629,12 +852,18 @@ class Vision:
             "seedbar_rejected_score": float(seed_res.rejected_score),
             "seedbar_center": seed_res.center,
             "seedbar_mode": seed_res.mode,
-            "clean": garden and (not basket_open) and (not seedbar_open),
+            "popup_close": popup_open,
+            "popup_close_score": float(popup_res.score),
+            "popup_close_center": popup_res.center,
+            "popup_close_mode": popup_res.mode,
+            "popup_close_template": popup_res.template_name,
+            "clean": garden and (not basket_open) and (not seedbar_open) and (not popup_open),
             "screen_size": (w, h),
             "matches": {
                 "garden": garden_res,
                 "basket": basket_res,
                 "seedbar": seed_res,
+                "popup_close": popup_res,
             },
         }
 
@@ -1056,6 +1285,6 @@ class Vision:
 
     def is_friend_garden(self, img_bgr: np.ndarray, state: dict | None = None) -> bool:
         state = state or self.detect_state(img_bgr)
-        if state["garden"] or state["seedbar"] or state["basket"]:
+        if state.get("popup_close") or state.get("garden") or state.get("seedbar") or state.get("basket"):
             return False
         return self.detect_active_card_center(img_bgr) is not None

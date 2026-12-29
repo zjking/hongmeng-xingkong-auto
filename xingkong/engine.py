@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from pathlib import Path
@@ -15,7 +16,7 @@ from .device import HdcDevice, HdcError, HdcStoppedError, mask_serial
 from .metrics import BASE_METRICS, ScreenMetrics
 from .profiles import DeviceProfile, device_profile_id
 from .recovery import RecoveryLevel, RecoveryManager
-from .vision import Vision, imread
+from .vision import MatchResult, Vision, imread
 
 
 def setup_logger() -> logging.Logger:
@@ -324,60 +325,211 @@ class AutomationEngine:
         return img
 
     # ---------- 页面准备（二级弹层自动关闭 + L0-L4 分级自愈与重启兜底） ----------
+    def _find_popup_close_fast(self, img) -> MatchResult | None:
+        """安全执行原生尺度快速弹窗关闭按钮检测（兼容仅接收单参数的 mock）。"""
+        if img is None:
+            return None
+        try:
+            hit = self.vision.find_popup_close(img, fast_only=True)
+        except TypeError:
+            try:
+                hit = self.vision.find_popup_close(img)
+            except Exception:
+                return None
+        except Exception:
+            return None
+        if (
+            hit is not None
+            and getattr(hit, "found", False)
+            and getattr(hit, "center", None) is not None
+            and not self.metrics.is_in_avoidance_zone(*hit.center)
+        ):
+            return hit
+        return None
+
+    def _extract_popup_hit(self, img, state: dict | None, *, scan_if_missing: bool = False) -> MatchResult | None:
+        """优先复用 `detect_state()` 已记录的弹窗关闭命中信息，避免重复全屏扫图。"""
+        if isinstance(state, dict):
+            matches = state.get("matches")
+            if isinstance(matches, dict):
+                cand = matches.get("popup_close")
+                if (
+                    cand is not None
+                    and getattr(cand, "found", False)
+                    and getattr(cand, "center", None) is not None
+                    and not self.metrics.is_in_avoidance_zone(*cand.center)
+                ):
+                    return cand
+            if state.get("popup_close") and state.get("popup_close_center") is not None:
+                center = state["popup_close_center"]
+                if not self.metrics.is_in_avoidance_zone(*center):
+                    return MatchResult(
+                        found=True,
+                        center=center,
+                        score=float(state.get("popup_close_score", 0.0)),
+                        mode=str(state.get("popup_close_mode", "color")),
+                        template_name=str(state.get("popup_close_template", "popup_close")),
+                    )
+            if scan_if_missing and "popup_close" not in state:
+                return self._find_popup_close_fast(img)
+        elif scan_if_missing:
+            return self._find_popup_close_fast(img)
+        return None
+
+    @staticmethod
+    def _parse_finite_float(value: object) -> float | None:
+        """安全解析有限浮点数，拒绝 None / bool / NaN / Inf / 非法类型。"""
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            num = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return num if math.isfinite(num) else None
+
+    def _is_trusted_clean_garden(self, img, state: dict | None) -> tuple[bool, MatchResult | None, str]:
+        """双保险核验干净花园判定：拦截弹窗关闭按钮命中、弹层遮挡以及低置信/非法 `mode=edge` 降级误判。"""
+        if not isinstance(state, dict):
+            return False, None, "状态无效"
+        # 仅当 state 声称已进入花园/干净状态且未携带 popup_close 检测结果时补跑快速弹窗核验
+        popup_hit = self._extract_popup_hit(
+            img,
+            state,
+            scan_if_missing=bool(state.get("garden") or state.get("clean")),
+        )
+        if popup_hit is not None or bool(state.get("popup_close")):
+            tpl_name = getattr(popup_hit, "template_name", "") or str(state.get("popup_close_template", "popup_close"))
+            return False, popup_hit, f"检测到弹窗关闭按钮 {tpl_name}"
+        if state.get("seedbar") or state.get("basket"):
+            return False, None, "存在种子栏或收获篮弹层"
+        if not state.get("clean"):
+            return False, None, ""
+        if "garden" in state and not state.get("garden"):
+            return False, None, ""
+        if state.get("garden_mode") == "edge":
+            raw_min = getattr(self.vision, "FRIEND_EDGE_MIN_SCORE", 0.72)
+            min_edge = (
+                float(raw_min)
+                if isinstance(raw_min, (int, float)) and not isinstance(raw_min, bool) and math.isfinite(raw_min)
+                else 0.72
+            )
+            raw_edge_thr = getattr(self.vision, "edge_threshold", None)
+            if (
+                isinstance(raw_edge_thr, (int, float))
+                and not isinstance(raw_edge_thr, bool)
+                and math.isfinite(raw_edge_thr)
+            ):
+                min_edge = max(min_edge, float(raw_edge_thr))
+            min_edge = max(min_edge, 0.72)
+
+            score = self._parse_finite_float(state.get("go_score"))
+            if score is None:
+                return (
+                    False,
+                    None,
+                    f"低置信边缘降级命中（mode=edge, score={state.get('go_score')!r} 无效）",
+                )
+            if score < min_edge:
+                return (
+                    False,
+                    None,
+                    f"低置信边缘降级命中（mode=edge, score={score:.3f} < {min_edge:.3f}）",
+                )
+        return True, None, ""
+
+    def _check_and_handle_external_app(self) -> str:
+        """检查前台是否为已知外部应用；若是则直接触发拉起/重启或进入 L4 安全退避，绝不在外部应用内误点或发 BACK。
+
+        返回值："not_external" | "recovered" | "abort" | "continue"
+        """
+        try:
+            fg = self.device.foreground_bundle() or ""
+        except HdcStoppedError:
+            raise
+        except HdcError:
+            fg = ""
+        if not fg or fg == STAR_BUNDLE:
+            return "not_external"
+        if self.cfg.auto_launch:
+            self._log(
+                f"检测到当前前台为外部应用（{fg}），跳过返回键与天空点击，直接触发鸿蒙星空拉起/重启链路"
+            )
+            rec_ext = self.recovery.relaunch_star_and_wait(
+                device=self.device,
+                metrics=self.metrics,
+                check_garden_fn=self._check_clean_garden_once,
+                sleep_fn=self.sleep,
+                log_fn=self._log,
+                stop_event=self.stop_event,
+            )
+            if rec_ext.stopped or self.stop_event.is_set():
+                return "abort"
+            if rec_ext.recovered:
+                return "recovered"
+            if rec_ext.should_abort_round:
+                self._status("连续失败，安全退避中（需人工检查）")
+                return "abort"
+            return "continue"
+        self.recovery.consecutive_failures = self.recovery.max_failures
+        self.recovery.last_level = RecoveryLevel.L4
+        self.recovery.in_l4_backoff = True
+        self._log(
+            f"检测到当前前台为外部应用（{fg}），已关闭自动拉起，不执行外部误操作并进入安全退避"
+        )
+        self._status("前台非鸿蒙星空，安全退避中")
+        return "abort"
+
     def _check_clean_garden_after_dismiss(self) -> bool:
         """关闭二级弹层后的快速干净花园复查。"""
         if self.stop_event.is_set():
             return False
-        _img, st, _ = self.screenshot_state()
-        return bool(st["garden"] and st["clean"])
+        img, st, _ = self.screenshot_state()
+        ok, _pop, _reason = self._is_trusted_clean_garden(img, st)
+        return ok
 
     def _check_clean_garden_once(self) -> bool:
         """重启轮询期间检查是否已进入干净花园；若遇到普通弹层或启动公告弹窗则尝试顺手关闭一次。"""
         if self.stop_event.is_set():
             return False
         img, state, _ = self.screenshot_state()
-        if state["garden"] and state["clean"]:
+        ok, cached_pop, reject_reason = self._is_trusted_clean_garden(img, state)
+        if ok:
             return True
-        if state["seedbar"] or state["basket"]:
+        if reject_reason and state.get("garden"):
+            self._log(f"重启轮询 [检测花园]：拒绝误判为干净花园（{reject_reason}）")
+        if state.get("seedbar") or state.get("basket"):
             self._tap_background()
             if self.sleep(0.6):
                 return False
-            _img2, st2, _ = self.screenshot_state()
-            return bool(st2["garden"] and st2["clean"])
-        # 重启刚进入时可能弹出公告/活动弹窗：轮询期仅执行原生尺度彩色快速匹配（避免每 2s 全降级扫描耗时）
-        if img is not None:
-            try:
-                hit = self.vision.find_popup_close(img, fast_only=True)
-            except TypeError:
-                try:
-                    hit = self.vision.find_popup_close(img)
-                except Exception:
-                    hit = None
-            except Exception:
-                hit = None
-            if (
-                hit is not None
-                and hit.found
-                and hit.center is not None
-                and not self.metrics.is_in_avoidance_zone(*hit.center)
-            ):
-                px, py = self.metrics.clamp_point(*hit.center)
-                self._log(
-                    f"重启加载期间检测到弹窗关闭按钮 {hit.template_name}"
-                    f"（score={hit.score:.2f}），点击 ({px}, {py})"
-                )
-                self.device.click(px, py)
-                if self.sleep(0.8):
-                    return False
-                _img3, st3, _ = self.screenshot_state()
-                return bool(st3["garden"] and st3["clean"])
+            img2, st2, _ = self.screenshot_state()
+            ok2, _p2, _r2 = self._is_trusted_clean_garden(img2, st2)
+            return ok2
+        # 重启刚进入时可能弹出公告/活动弹窗：优先复用 detect_state() 命中坐标，未检查过时再执行原生尺度快路径
+        hit = cached_pop
+        if hit is None and img is not None and (not isinstance(state, dict) or "popup_close" not in state):
+            hit = self._find_popup_close_fast(img)
+        if hit is not None and hit.found and hit.center is not None:
+            px, py = self.metrics.clamp_point(*hit.center)
+            self._log(
+                f"重启加载期间检测到弹窗关闭按钮 {hit.template_name}"
+                f"（score={hit.score:.2f}），点击 ({px}, {py})"
+            )
+            self.device.click(px, py)
+            if self.sleep(0.8):
+                return False
+            img3, st3, _ = self.screenshot_state()
+            ok3, _p3, _r3 = self._is_trusted_clean_garden(img3, st3)
+            return ok3
         return False
 
     def ensure_garden(self) -> bool:
         """确保手机停在干净的花园主页（无弹层），支持二级页面自动关闭、外部 App 零误触保护与 L0-L4 分级自愈/重启兜底。"""
-        max_attempts = max(4, self.recovery.max_failures + 3)
-        overlay_dismiss_streak = 0
+        pre_recovery_budget = 3
+        max_attempts = max(4, self.recovery.max_failures + pre_recovery_budget + 1)
+        pre_recovery_steps = 0
+        overlay_dismiss_total = 0
         popup_dismiss_attempted = False
+        popup_click_total = 0
         for _attempt in range(max_attempts):
             if self.stop_event.is_set():
                 return False
@@ -387,35 +539,46 @@ class AutomationEngine:
             if self.stop_event.is_set():
                 return False
             if state["seedbar"] or state["basket"]:
-                if overlay_dismiss_streak < 2:
-                    overlay_dismiss_streak += 1
+                if overlay_dismiss_total < 2 and pre_recovery_steps < pre_recovery_budget:
+                    overlay_dismiss_total += 1
+                    pre_recovery_steps += 1
                     self._log(
                         f"阶段 [检测花园]：关闭当前弹层（seed={state['seedbar_score']:.2f}, "
-                        f"basket={state['basket_score']:.2f}，连续第 {overlay_dismiss_streak}/2 次，耗时 {dt_ms:.0f} ms）"
+                        f"basket={state['basket_score']:.2f}，第 {overlay_dismiss_total}/2 次，耗时 {dt_ms:.0f} ms）"
                     )
                     self._tap_background()
                     if self.sleep(0.8):
                         return False
                     continue
-                self._log("连续 2 次点击天空未能关闭弹层，转入 L0-L4 分级自愈状态机")
+                self._log("弹层预清理预算已耗尽且仍未关闭弹层，转入 L0-L4 分级自愈状态机")
+                cached_pop = None
             else:
-                overlay_dismiss_streak = 0
-                if state["garden"]:
+                is_clean, cached_pop, reject_reason = self._is_trusted_clean_garden(img, state)
+                if is_clean:
                     self.recovery.record_success()
                     self._log(
                         f"阶段 [检测花园]：已确认干净花园（score={state['go_score']:.2f}, "
                         f"mode={state.get('garden_mode', 'color')}，耗时 {dt_ms:.0f} ms）"
                     )
                     return True
-                # 非花园且非种子栏/收获篮：
-                # 1) 若 popup_close_* 明确命中，直接点击关闭按钮并复检；
-                # 2) 若模板未命中，先短暂重截过滤瞬时帧并核查 foreground_bundle()：
-                #    外部 App 严禁发送 BACK 或点击 (1000,700)，直接走拉起/重启链路；
-                #    仍在鸿蒙星空内才执行 dismiss_popup，且每次尝试后 continue 刷新截图不携带过期帧。
-                if not popup_dismiss_attempted:
+                if reject_reason and state.get("garden"):
+                    self._log(
+                        f"阶段 [检测花园]：拒绝误判为干净花园（{reject_reason}，耗时 {dt_ms:.0f} ms），转入弹窗/场景核验"
+                    )
+                # 非花园且非种子栏/收获篮（或被拦截的低置信 edge / 弹窗画面）：
+                # 1) 在本轮统一预清理预算（pre_recovery_budget=3）内，优先复用 detect_state() 已检出的 popup_close_* 坐标
+                #    直接点击关闭按钮并复检（最多 2 次弹窗点击以支持嵌套弹窗，且预算绝不因弹层/弹窗交替被重置）；
+                # 2) 若模板未命中，短暂重截过滤瞬时帧并核查前台应用（外部 App 零误触保护），确认仍在鸿蒙星空内才执行 dismiss_popup。
+                can_direct_popup = (
+                    cached_pop is not None
+                    and popup_click_total < 2
+                    and pre_recovery_steps < pre_recovery_budget
+                )
+                can_first_dismiss = (not popup_dismiss_attempted) and pre_recovery_steps < pre_recovery_budget
+                if can_first_dismiss or can_direct_popup:
                     popup_dismiss_attempted = True
-                    popup_hit = None
-                    if img is not None:
+                    popup_hit = cached_pop
+                    if popup_hit is None and img is not None:
                         try:
                             popup_hit = self.vision.find_popup_close(img)
                         except Exception:
@@ -426,6 +589,8 @@ class AutomationEngine:
                         and popup_hit.center is not None
                         and not self.metrics.is_in_avoidance_zone(*popup_hit.center)
                     ):
+                        popup_click_total += 1
+                        pre_recovery_steps += 1
                         px, py = self.metrics.clamp_point(*popup_hit.center)
                         self._log(
                             f"阶段 [关闭二级弹层]：命中关闭按钮 {popup_hit.template_name}"
@@ -450,44 +615,24 @@ class AutomationEngine:
                     img, state, _ = self.screenshot_state()
                     if self.stop_event.is_set():
                         return False
-                    if state["garden"] and state["clean"]:
+                    ok_retry, pop_retry, _reason_retry = self._is_trusted_clean_garden(img, state)
+                    if ok_retry:
                         self.recovery.record_success()
                         return True
                     if state["seedbar"] or state["basket"]:
+                        pre_recovery_steps += 1
                         continue
 
-                    fg = self.device.foreground_bundle() or ""
-                    if fg and fg != STAR_BUNDLE:
-                        if self.cfg.auto_launch:
-                            self._log(
-                                f"检测到当前前台为外部应用（{fg}），跳过返回键与天空点击，直接触发鸿蒙星空拉起/重启链路"
-                            )
-                            rec_ext = self.recovery.relaunch_star_and_wait(
-                                device=self.device,
-                                metrics=self.metrics,
-                                check_garden_fn=self._check_clean_garden_once,
-                                sleep_fn=self.sleep,
-                                log_fn=self._log,
-                                stop_event=self.stop_event,
-                            )
-                            if rec_ext.stopped or self.stop_event.is_set():
-                                return False
-                            if rec_ext.recovered:
-                                return True
-                            if rec_ext.should_abort_round:
-                                self._status("连续失败，安全退避中（需人工检查）")
-                                return False
-                            continue
-                        self.recovery.consecutive_failures = self.recovery.max_failures
-                        self.recovery.last_level = RecoveryLevel.L4
-                        self.recovery.in_l4_backoff = True
-                        self._log(
-                            f"检测到当前前台为外部应用（{fg}），已关闭自动拉起，不执行外部误操作并进入安全退避"
-                        )
-                        self._status("前台非鸿蒙星空，安全退避中")
+                    ext_action = self._check_and_handle_external_app()
+                    if ext_action == "recovered":
+                        return True
+                    if ext_action == "abort":
                         return False
+                    if ext_action == "continue":
+                        continue
 
-                    # 确认仍在鸿蒙星空内（或包名未知）：执行二级弹层关闭序列，结束后 continue 刷新截图
+                    # 确认仍在鸿蒙星空内（或包名未知）：执行二级弹层关闭序列，消耗 1 点预清理预算并 continue 刷新截图
+                    pre_recovery_steps += 1
                     self._log("阶段 [关闭二级弹层]：确认位于鸿蒙星空内，依次尝试关闭按钮/返回键/安全天空点")
                     closed, _method = self.recovery.dismiss_popup(
                         img_bgr=img,
@@ -499,6 +644,7 @@ class AutomationEngine:
                         sleep_fn=self.sleep,
                         log_fn=self._log,
                         stop_event=self.stop_event,
+                        popup_hit=pop_retry,
                     )
                     if self.stop_event.is_set():
                         return False
@@ -506,7 +652,18 @@ class AutomationEngine:
                         return True
                     continue
 
-            # 非花园，或连续关闭仍未回到干净花园：统一交由 L0-L4 分级自愈状态机（含 L3 重启兜底与 L4 安全退避）
+                # [M-3] 解耦外部应用零误触守卫：进入 L0-L4 恢复前，任何非花园、非弹层、非弹窗关闭命中路径
+                # 均必须先核查 foreground_bundle()，杜绝首帧关闭弹窗后切至外部 App 时在外部 App 内误点或发 BACK
+                if cached_pop is None:
+                    ext_action = self._check_and_handle_external_app()
+                    if ext_action == "recovered":
+                        return True
+                    if ext_action == "abort":
+                        return False
+                    if ext_action == "continue":
+                        continue
+
+            # 非花园，或预清理预算已耗尽仍未回到干净花园：统一交由 L0-L4 分级自愈状态机（含 L3 重启兜底与 L4 安全退避）
             rec = self.recovery.recover(
                 img_bgr=img,
                 device=self.device,
@@ -518,6 +675,7 @@ class AutomationEngine:
                 log_fn=self._log,
                 check_garden_fn=self._check_clean_garden_once,
                 stop_event=self.stop_event,
+                popup_hit=cached_pop,
             )
             if rec.stopped or self.stop_event.is_set():
                 return False
@@ -529,7 +687,8 @@ class AutomationEngine:
         if self.stop_event.is_set():
             return False
         img, state, _ = self.screenshot_state()
-        if state["garden"] and state["clean"]:
+        ok_tail, _, _ = self._is_trusted_clean_garden(img, state)
+        if ok_tail:
             self.recovery.record_success()
             return True
         return False
@@ -549,9 +708,10 @@ class AutomationEngine:
                 raise
             except HdcError:
                 return
-            if not (state["seedbar"] or state["basket"]) and state["garden"]:
+            ok_clean, cached_pop, _ = self._is_trusted_clean_garden(img, state)
+            if ok_clean:
                 return
-            if not state["garden"] and not (state["seedbar"] or state["basket"]):
+            if not (state["seedbar"] or state["basket"]):
                 fg = self.device.foreground_bundle() or ""
                 if fg and fg != STAR_BUNDLE:
                     self._log(f"关闭弹层跳过外部应用（{fg}），交由花园检测自愈处理")
@@ -566,6 +726,7 @@ class AutomationEngine:
                     sleep_fn=self.sleep,
                     log_fn=self._log,
                     stop_event=self.stop_event,
+                    popup_hit=cached_pop,
                 )
                 if closed or self.stop_event.is_set():
                     return
@@ -803,7 +964,8 @@ class AutomationEngine:
         """点击空地打开种子栏，按分批高速连点目标作物图标并每批复检面板状态完成播种。"""
         self._dismiss_overlay()
         base_img, state, _ = self.screenshot_state()
-        if not state["garden"]:
+        ok_plant_start, _, _ = self._is_trusted_clean_garden(base_img, state)
+        if not ok_plant_start:
             self._log("播种前不在干净花园页面")
             return False
         if self.use_visual and self.vision.find_mature_flowers(base_img):
@@ -966,8 +1128,9 @@ class AutomationEngine:
         self._dismiss_overlay()
         if self.stop_event.is_set():
             return False
-        _img, state, _ = self.screenshot_state()
-        if state["garden"]:
+        img_end, state, _ = self.screenshot_state()
+        ok_plant_end, _, _ = self._is_trusted_clean_garden(img_end, state)
+        if ok_plant_end:
             self.recovery.record_success()
             self._status("播种完成，等待成熟")
             self._log(f"播种完成（实际连点 {planted} 次，总耗时 {(time.perf_counter() - t_plant_start):.1f}s）")
@@ -1288,13 +1451,15 @@ class AutomationEngine:
                     self._log("收到停止指令，已立即中止")
                     break
                 img, state, _ = self.screenshot_state()
-                if not state["clean"]:
+                ok_clean, _, _ = self._is_trusted_clean_garden(img, state)
+                if not ok_clean:
                     self._dismiss_overlay()
                     if self.stop_event.is_set():
                         self._log("收到停止指令，已立即中止")
                         break
                     img, state, _ = self.screenshot_state()
-                if not state["clean"]:
+                    ok_clean, _, _ = self._is_trusted_clean_garden(img, state)
+                if not ok_clean:
                     self._log("花园画面未处于可操作状态，稍后重试")
                     allow_keep_awake = False
                     next_check = time.monotonic() + 5
@@ -1354,7 +1519,8 @@ class AutomationEngine:
                         break
                     if not ok and self.use_visual:
                         img2, st2, _ = self.screenshot_state()
-                        if st2["clean"]:
+                        ok_harvest_check, _, _ = self._is_trusted_clean_garden(img2, st2)
+                        if ok_harvest_check:
                             fl = self.vision.find_mature_flowers(img2)
                             ok = bool(fl) and self.harvest_all(img2, fl)
                     self.mark_user_activity()
@@ -1426,12 +1592,17 @@ class AutomationEngine:
                 return False
             self.use_visual = crops.has_mature_template(self.cfg.crop_name)
             img, state, _ = self.screenshot_state()
-            if not state["clean"]:
+            ok_once, _, _ = self._is_trusted_clean_garden(img, state)
+            if not ok_once:
                 self._dismiss_overlay()
                 if self.stop_event.is_set():
                     self._log("收到停止指令，已立即中止")
                     return False
                 img, state, _ = self.screenshot_state()
+                ok_once, _, _ = self._is_trusted_clean_garden(img, state)
+                if not ok_once:
+                    self._log("花园画面未处于可操作状态，中止本轮")
+                    return False
             if self.use_visual:
                 flowers = self.vision.find_mature_flowers(img)
                 if flowers:

@@ -112,6 +112,7 @@ class RecoveryManager:
         sleep_fn: Callable[[float], object] | None = None,
         log_fn: Callable[[str], None] | None = None,
         stop_event=None,
+        popup_hit=None,
     ) -> tuple[bool, str]:
         """按顺序尝试关闭误点弹出的探索日志/图鉴/背包等二级弹层：① popup_close_* ② press_back ③ 安全天空点。"""
         m = metrics or ScreenMetrics()
@@ -124,9 +125,8 @@ class RecoveryManager:
         if _is_stopped():
             return False, "stopped"
 
-        # ① 优先匹配 popup_close_* 模板点击关闭
-        popup_hit = None
-        if img_bgr is not None and vision is not None:
+        # ① 优先复用已命中的 popup_close_* 结果，未提供时再现场匹配关闭按钮
+        if popup_hit is None and img_bgr is not None and vision is not None:
             try:
                 popup_hit = vision.find_popup_close(img_bgr)
             except Exception:
@@ -345,6 +345,7 @@ class RecoveryManager:
         log_fn: Callable[[str], None] | None = None,
         check_garden_fn: Callable[[], bool] | None = None,
         stop_event=None,
+        popup_hit=None,
     ) -> RecoveryResult:
         """推进一次失败计数并执行对应层级的自愈动作。"""
         self.consecutive_failures += 1
@@ -388,8 +389,7 @@ class RecoveryManager:
 
         if level == RecoveryLevel.L2:
             self.in_l4_backoff = False
-            popup_hit = None
-            if img_bgr is not None and vision is not None:
+            if popup_hit is None and img_bgr is not None and vision is not None:
                 try:
                     popup_hit = vision.find_popup_close(img_bgr)
                 except Exception:
